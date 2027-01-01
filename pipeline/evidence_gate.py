@@ -121,6 +121,15 @@ _NEGATIVE_MARKERS = (
     "no deterministic ",
     "no free fluid",
     "no suspicious ",
+    "no obvious",
+    "without obvious",
+    "no gross",
+    "no significant",
+    "no evidence of",
+    "within normal limits",
+    "normal appearance",
+    "appears clear",
+    "appear clear",
     "no pleural effusion",
     "no pericardial effusion",
     "no ascites",
@@ -139,6 +148,8 @@ _NEGATIVE_MARKERS = (
     "no calcification",
     "negative for ",
 )
+
+_QUANT_METRIC_RE = re.compile(r"\d+(?:\.\d+)?\s*(?:cc|ml|mm|cm|hu)\b", re.IGNORECASE)
 
 _EXPLICIT_ID_PATTERN = re.compile(r"\[#([A-Za-z0-9_.-]+)\]")
 _SPLIT_BOUNDARY_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\[(])")
@@ -285,6 +296,23 @@ def build_evidence_registry(
             continue
         fname = str(pf.get("finding_name") or pf.get("prompt") or pf.get("finding") or "finding")
         loc = str(pf.get("subregion_location") or pf.get("anatomical_location") or "")
+        z_cand = pf.get("slice_index")
+        reg_cand = _infer_region_from_text(f"{fname} {loc}")
+        kw_cand = _extract_tokens(f"{fname} {loc}")
+        # Prevent duplicate pf_01 / pf_02 entries for the same organ/family/Z already registered from v4_candidates
+        dup_existing = False
+        for ent in entries:
+            if ent["is_organ_only"]:
+                continue
+            if ent["link"].region != reg_cand:
+                continue
+            z_ent = ent["link"].z_slice
+            z_close = (z_cand is None) or (z_ent is None) or (abs(int(z_cand) - int(z_ent)) <= 6)
+            if z_close and len(kw_cand & ent["keywords"]) >= 2:
+                dup_existing = True
+                break
+        if dup_existing:
+            continue
         ver_info = ver_by_id.get(fid) if isinstance(ver_by_id.get(fid), dict) else {}
         ver_status = _norm_verifier_status(
             ver_info.get("verifier_status") or pf.get("verifier_status") or pf.get("consensus_tier"),
@@ -467,8 +495,13 @@ def _contains_positive_pathology_claim(sent: str) -> bool:
     sl = sent.lower()
     if "unsegmented regional review" in sl:
         return True
-    # Remove explicitly negated clauses (`no ...` / `without ...`) before checking positive terms
-    scrubbed = re.sub(r"\b(?:no|without|negative for|absence of)\s+[^.;,]+", " ", sl)
+    # Remove negated clauses spanning comma-separated lists up to sentence/contrast boundaries
+    scrubbed = re.sub(
+        r"\b(?:no obvious|without obvious|no gross|no evidence of|free of|absence of|negative for|without|no)\s+"
+        r"[^.;]+?(?=(?:[.;]|\bbut\b|\bhowever\b|\bexcept\b|\balthough\b|$))",
+        " ",
+        sl,
+    )
     return any(term in scrubbed for term in _POSITIVE_CLAIM_TERMS)
 
 
@@ -491,9 +524,15 @@ def _match_sentence_to_evidence(
     entries: List[Dict[str, Any]] = registry.get("entries") or []
     artifact_ids: Set[str] = registry.get("artifact_finding_ids") or set()
 
+    # 0. Reject raw unsegmented fallback review headers from primary prose
+    if "unsegmented regional review" in sent.lower():
+        return ([], True, "regional_fallback_unsegmented_review")
+
     # 1. Explicit `[#finding_id]` citations take highest precedence
     explicit_ids = _EXPLICIT_ID_PATTERN.findall(sent)
     if explicit_ids:
+        if "malformed verifier output" in sent.lower():
+            return ([], False, None)
         valid_links: List[EvidenceLink] = []
         for fid in explicit_ids:
             if fid in artifact_ids:
@@ -504,7 +543,9 @@ def _match_sentence_to_evidence(
                 return ([], True, f"unknown_finding_id_{fid}")
         return (valid_links, True, None)
 
-    # 2. Limitation / triage / normal-negative statements are never over-quarantined
+    # 2. Limitation / triage / normal-negative / verifier-error disclosures are never over-quarantined
+    if "malformed verifier output" in sent.lower():
+        return ([], False, None)
     if _is_limitation_or_triage_sentence(sent):
         return ([], False, None)
     has_pos_claim = _contains_positive_pathology_claim(sent)
@@ -564,8 +605,8 @@ def _match_sentence_to_evidence(
             return (top_links[:3], True, None)
         return ([], True, "ungrounded_positive_vlm_claim_without_evidence_link")
 
-    # Non-positive organ morphometry line (e.g., "Liver (volume 1450.0 cc, mean 55.0 HU)")
-    if organ_matches:
+    # Attach organ-atlas links ONLY when the sentence cites quantitative measurements (never on qualitative normal lines)
+    if organ_matches and _QUANT_METRIC_RE.search(sent):
         return ([ent["link"] for ent in organ_matches[:3]], False, None)
     return ([], False, None)
 
@@ -696,12 +737,20 @@ def enforce_evidence_gate(
     gated["pathology_findings"] = kept_pfs
 
     # 5. Unsegmented regional fallback review notes (`detector_confirmed=False`) never enter primary Findings
+    seen_q_keys: Set[str] = {
+        " ".join(re.sub(r"\*\*+", "", q.text).lower().split()) for q in quarantined_notes
+    }
     for fb in regional_fallback_reviews or ():
         if not isinstance(fb, dict) or fb.get("detector_confirmed"):
             continue
-        txt = str(fb.get("summary_text") or "").strip()
-        if not txt or _is_negative_or_normal_sentence(txt):
+        raw_txt = str(fb.get("summary_text") or "").strip()
+        clean_txt = re.sub(r"\*\*([^*]+)\*\*", r"\1", raw_txt).replace("**", "").strip()
+        if not clean_txt or _is_negative_or_normal_sentence(clean_txt):
             continue
+        q_key = " ".join(clean_txt.lower().split())
+        if q_key in seen_q_keys:
+            continue
+        seen_q_keys.add(q_key)
         q_rsn = f"regional_fallback_unsegmented_review_{fb.get('region', 'unknown')}"
         if strict_mode:
             dropped_count += 1
@@ -710,12 +759,22 @@ def enforce_evidence_gate(
                 EvidenceLinkedSentence(
                     sentence_id=_next_id("q"),
                     section=f"regional_fallback.{fb.get('region', 'unknown')}",
-                    text=txt,
+                    text=clean_txt,
                     evidence_links=(),
                     quarantined=True,
                     quarantine_reason=q_rsn,
                 )
             )
+
+    # Deduplicate quarantined_notes cleanly while preserving order
+    dedup_q: List[EvidenceLinkedSentence] = []
+    seen_final_q: Set[str] = set()
+    for q in quarantined_notes:
+        qk = " ".join(re.sub(r"\*\*+", "", q.text).lower().split())
+        if qk not in seen_final_q:
+            seen_final_q.add(qk)
+            dedup_q.append(q)
+    quarantined_notes = dedup_q
 
     # Deduplicate collected EvidenceLink objects
     unique_links: List[Dict[str, Any]] = []

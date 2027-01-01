@@ -72,8 +72,11 @@ def _render_evidence_badge_html(
         parts.append(f"{val_s} {unit}".strip())
     if ev.get("mean_hu") is not None:
         parts.append(f"{float(ev['mean_hu']):.1f} HU")
-    ver_s = sanitize_legacy_tier_label(ev.get("verifier_status") or "INDETERMINATE")
-    parts.append(ver_s)
+    if fid.startswith("org_"):
+        parts.append("ATLAS_METRIC")
+    else:
+        ver_s = sanitize_legacy_tier_label(ev.get("verifier_status") or "INDETERMINATE")
+        parts.append(ver_s)
     cal_d = cal_by_id.get(fid)
     if isinstance(cal_d, dict):
         parts.append(str(cal_d.get("status") or "UNCALIBRATED"))
@@ -1153,10 +1156,15 @@ def build_draft_report_html(
         for es in ev_sentences:
             if isinstance(es, dict) and es.get("section") == "findings" and not es.get("quarantined"):
                 t_txt = str(es.get("text") or "")
-                b_html = " ".join(
-                    _render_evidence_badge_html(ev, cal_by_id, gallery_ids)
-                    for ev in (es.get("evidence_links") or [])
-                    if isinstance(ev, dict)
+                hide_badges = "malformed verifier output" in t_txt.lower()
+                b_html = (
+                    ""
+                    if hide_badges
+                    else " ".join(
+                        _render_evidence_badge_html(ev, cal_by_id, gallery_ids)
+                        for ev in (es.get("evidence_links") or [])
+                        if isinstance(ev, dict)
+                    )
                 )
                 findings_rendered_parts.append(
                     f"<p style='margin:4px 0;'>{_esc(t_txt)}{(' ' + b_html) if b_html else ''}</p>"

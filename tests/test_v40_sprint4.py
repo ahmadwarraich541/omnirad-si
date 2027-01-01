@@ -181,7 +181,9 @@ class TestV40Sprint4CalibrationAndEvidence(unittest.TestCase):
         self.assertFalse(res_s.passed)
         self.assertEqual(gated_s["unverified_vlm_notes"], [])
         self.assertEqual(res_s.quarantined_count, 0)
-        self.assertEqual(res_s.dropped_count, res_q.quarantined_count)
+        # Strict mode drops every violation (4 raw occurrences; quarantine mode deduplicated the repeated breast sentence into 3 unique notes)
+        self.assertEqual(res_s.dropped_count, len(res_q.violation_reasons))
+        self.assertGreaterEqual(res_s.dropped_count, res_q.quarantined_count)
         self.assertNotIn("right breast mass", gated_s["findings"])
         self.assertIn("No acute pleural effusion identified.", gated_s["findings"])
 

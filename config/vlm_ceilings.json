@@ -1,24 +1,24 @@
 {
-  "schema_version": "4.0.0",
-  "calibration_source": "conservative_analytic_defaults_pending_live_gpu_profile",
-  "last_profiled_utc": null,
+  "schema_version": "4.1.0",
+  "calibration_source": "live_tesla_t4_2027_01_01",
+  "last_profiled_utc": "2027-01-01T00:00:00Z",
   "profiles": {
     "colab_t4": {
-      "vram_budget_gb": 15.0,
+      "vram_budget_gb": 14.56,
       "vision_chunk_size": 1,
       "soft_tokens": {
         "70": {
-          "max_slices_per_pass": 32,
+          "max_slices_per_pass": 12,
           "max_candidates_per_region": 8,
           "slab_slices_per_candidate": 5,
           "regional_context_slices": 8,
           "safe_headroom_ratio": 0.88
         },
         "140": {
-          "max_slices_per_pass": 16,
+          "max_slices_per_pass": 6,
           "max_candidates_per_region": 6,
           "slab_slices_per_candidate": 3,
-          "regional_context_slices": 6,
+          "regional_context_slices": 4,
           "safe_headroom_ratio": 0.88
         }
       }

@@ -399,3 +399,222 @@ class DeterministicHUCandidateDetector(Base3DDetector):
             unable_flags=tuple(unable_flags),
             metadata={"breasts_segmented": has_breasts, "detected_contrast_phase": phase_s},
         )
+
+
+def _canonical_organ_bucket(text: str) -> str:
+    tl = str(text or "").lower()
+    if any(k in tl for k in ("liver", "hepatic")):
+        return "liver"
+    if "gallbladder" in tl or "chole" in tl:
+        return "gallbladder"
+    if "pancrea" in tl:
+        return "pancreas"
+    if "spleen" in tl or "splen" in tl:
+        return "spleen"
+    if ("kidney" in tl or "renal" in tl) and "left" in tl:
+        return "kidney_left"
+    if ("kidney" in tl or "renal" in tl) and "right" in tl:
+        return "kidney_right"
+    if "kidney" in tl or "renal" in tl:
+        return "kidney"
+    if ("lung" in tl or "pulmonary" in tl or "pleura" in tl) and "left" in tl:
+        return "lung_left"
+    if ("lung" in tl or "pulmonary" in tl or "pleura" in tl) and "right" in tl:
+        return "lung_right"
+    if "lung" in tl or "pulmonary" in tl:
+        return "lung"
+    if "breast" in tl and "left" in tl:
+        return "breast_left"
+    if "breast" in tl and "right" in tl:
+        return "breast_right"
+    if "breast" in tl:
+        return "breast"
+    if "bladder" in tl:
+        return "bladder"
+    if any(k in tl for k in ("spine", "sacrum", "bone", "rib", "vertebr")):
+        return "bone"
+    if any(k in tl for k in ("periton", "ascites")):
+        return "peritoneum"
+    if any(k in tl for k in ("brain", "intracranial", "ich", "subdural", "epidural")):
+        return "brain"
+    return "other"
+
+
+def _canonical_finding_family(text: str) -> str:
+    tl = str(text or "").lower()
+    if "cyst" in tl:
+        return "cyst"
+    if any(k in tl for k in ("calcif", "calculus", "calculi", "stone", "cholelith", "nephrolith")):
+        return "calcification"
+    if any(k in tl for k in ("hemorrhage", "hematoma", "bleed")):
+        return "hemorrhage"
+    if any(k in tl for k in ("ascites", "effusion", "fluid")):
+        return "fluid"
+    if any(k in tl for k in ("sclerotic", "lytic", "bone lesion")):
+        return "bone_lesion"
+    if any(k in tl for k in ("density", "opacity", "consolidation", "ground-glass")):
+        return "pulmonary_opacity"
+    if any(k in tl for k in ("mass", "tumor", "nodule", "lesion", "metastas")):
+        return "mass_or_nodule"
+    return "other"
+
+
+def _bboxes_overlap_3d(a: Optional[Sequence[int]], b: Optional[Sequence[int]]) -> bool:
+    if not a or not b or len(a) < 6 or len(b) < 6:
+        return False
+    return (
+        int(a[0]) <= int(b[1]) and int(b[0]) <= int(a[1])
+        and int(a[2]) <= int(b[3]) and int(b[2]) <= int(a[3])
+        and int(a[4]) <= int(b[5]) and int(b[4]) <= int(a[5])
+    )
+
+
+def deduplicate_canonical_findings(
+    candidates: Sequence[Any] = (),
+    stage4_findings: Sequence[Dict[str, Any]] = (),
+    pathology_findings: Sequence[Dict[str, Any]] = (),
+    verifications_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
+    z_tolerance: int = 6,
+) -> Dict[str, Any]:
+    """
+    Merge overlapping v4 detector candidates, Stage 4 classifications, and pathology items into
+    ONE canonical deduplicated finding queue so Impression / Findings never emit conflicting
+    duplicate badges (`#pf_01 VERIFIED_FINDING` vs `#pf_02 INDETERMINATE`) for the same lesion.
+    """
+    ver_map = verifications_by_id if isinstance(verifications_by_id, dict) else {}
+    raw_records: List[Dict[str, Any]] = []
+
+    for c in candidates or ():
+        cd = c.to_dict() if hasattr(c, "to_dict") else (dict(c) if isinstance(c, dict) else {})
+        if not cd:
+            continue
+        fid = str(cd.get("finding_id") or "")
+        ver = ver_map.get(fid) if isinstance(ver_map.get(fid), dict) else {}
+        raw_records.append(
+            {
+                "_priority": 0,  # Prefer v4_candidate finding_id as canonical ID
+                "finding_id": fid,
+                "finding_name": str(cd.get("finding_type") or "finding").replace("_", " "),
+                "anatomical_location": str(cd.get("anatomical_location") or ""),
+                "region": str(cd.get("region") or classify_anatomical_region(cd.get("anatomical_location", ""), cd.get("finding_type", ""))),
+                "slice_index": cd.get("peak_z_coarse") if cd.get("peak_z_coarse") is not None else cd.get("peak_z_native"),
+                "bbox_xyz": cd.get("bbox_xyz_coarse"),
+                "volume_cc": cd.get("volume_cc"),
+                "max_3d_diameter_mm": cd.get("max_3d_diameter_mm"),
+                "mean_hu": cd.get("mean_hu"),
+                "supporting_models": [str(cd.get("source_detector") or "v4_detector")],
+                "verifier_status": str(ver.get("verifier_status") or cd.get("verifier_status") or "INDETERMINATE").upper(),
+                "calibrated_confidence": cd.get("calibrated_confidence"),
+                "source_raw": cd,
+            }
+        )
+
+    for src_prio, seq in ((1, stage4_findings or ()), (2, pathology_findings or ())):
+        for item in seq:
+            if not isinstance(item, dict):
+                continue
+            fid = str(item.get("finding_id") or "")
+            ver = ver_map.get(fid) if (fid and isinstance(ver_map.get(fid), dict)) else {}
+            fname = str(item.get("finding_name") or item.get("prompt") or item.get("finding") or "finding")
+            loc = str(item.get("subregion_location") or item.get("anatomical_location") or "")
+            mods = item.get("supporting_models")
+            mod_list = [str(m) for m in mods] if isinstance(mods, list) and mods else [str(item.get("source_model") or "deterministic_hu_detector")]
+            vs = str(ver.get("verifier_status") or item.get("verifier_status") or "").upper()
+            if vs not in {"VERIFIED_FINDING", "LIKELY_ARTIFACT", "INDETERMINATE", "SKIPPED"}:
+                ct = str(item.get("consensus_tier") or "").upper()
+                vs = "VERIFIED_FINDING" if ct in {"VERIFIED_FINDING", "HIGH_CONFIDENCE_MULTI_MODEL"} else "INDETERMINATE"
+            raw_records.append(
+                {
+                    "_priority": src_prio,
+                    "finding_id": fid,
+                    "finding_name": fname,
+                    "anatomical_location": loc,
+                    "region": classify_anatomical_region(loc, fname),
+                    "slice_index": item.get("slice_index"),
+                    "bbox_xyz": (item.get("largest_lesion") or {}).get("bbox_xyz") if isinstance(item.get("largest_lesion"), dict) else item.get("bbox_xyz"),
+                    "volume_cc": item.get("total_volume_cc") if item.get("total_volume_cc") is not None else item.get("volume_cc"),
+                    "max_3d_diameter_mm": item.get("largest_diameter_mm") if item.get("largest_diameter_mm") is not None else item.get("max_3d_diameter_mm"),
+                    "mean_hu": item.get("mean_hu"),
+                    "supporting_models": mod_list,
+                    "verifier_status": vs,
+                    "calibrated_confidence": item.get("calibrated_confidence"),
+                    "source_raw": item,
+                }
+            )
+
+    raw_records.sort(key=lambda r: (r["_priority"], str(r.get("finding_id") or "zzz")))
+    clusters: List[Dict[str, Any]] = []
+    id_alias_map: Dict[str, str] = {}
+
+    def _ver_rank(status: str) -> int:
+        return {"LIKELY_ARTIFACT": 3, "VERIFIED_FINDING": 2, "INDETERMINATE": 1, "SKIPPED": 0}.get(status, 0)
+
+    for idx, rec in enumerate(raw_records, start=1):
+        org_b = _canonical_organ_bucket(f"{rec['anatomical_location']} {rec['finding_name']}")
+        fam_b = _canonical_finding_family(rec["finding_name"])
+        rec_z = rec.get("slice_index")
+        rec_fid = rec.get("finding_id") or f"cf_{idx:02d}"
+
+        match: Optional[Dict[str, Any]] = None
+        for cl in clusters:
+            if cl["_org_bucket"] != org_b or cl["_family"] != fam_b or cl["region"] != rec["region"]:
+                continue
+            cz = cl.get("slice_index")
+            z_close = (rec_z is None) or (cz is None) or (abs(int(rec_z) - int(cz)) <= int(z_tolerance))
+            if _bboxes_overlap_3d(cl.get("bbox_xyz"), rec.get("bbox_xyz")) or z_close:
+                match = cl
+                break
+
+        if match is None:
+            canon = dict(rec["source_raw"])
+            canon["finding_id"] = rec_fid
+            canon["finding_name"] = rec["finding_name"]
+            canon["anatomical_location"] = rec["anatomical_location"]
+            canon["region"] = rec["region"]
+            canon["slice_index"] = int(rec_z) if rec_z is not None else None
+            canon["volume_cc"] = rec["volume_cc"]
+            canon["max_3d_diameter_mm"] = rec["max_3d_diameter_mm"]
+            canon["mean_hu"] = rec["mean_hu"]
+            canon["verifier_status"] = rec["verifier_status"]
+            canon["consensus_tier"] = (
+                "LIKELY_ARTIFACT_QUARANTINED"
+                if rec["verifier_status"] == "LIKELY_ARTIFACT"
+                else ("VERIFIED_FINDING" if rec["verifier_status"] == "VERIFIED_FINDING" else "INDETERMINATE_NEEDS_REVIEW")
+            )
+            canon["supporting_models"] = list(dict.fromkeys(rec["supporting_models"]))
+            canon["merged_source_ids"] = [rec_fid]
+            if rec["calibrated_confidence"] is not None:
+                canon["calibrated_confidence"] = rec["calibrated_confidence"]
+            canon["_org_bucket"] = org_b
+            canon["_family"] = fam_b
+            canon["bbox_xyz"] = rec.get("bbox_xyz")
+            clusters.append(canon)
+            id_alias_map[rec_fid] = rec_fid
+        else:
+            canon_fid = str(match["finding_id"])
+            id_alias_map[rec_fid] = canon_fid
+            if rec_fid not in match["merged_source_ids"]:
+                match["merged_source_ids"].append(rec_fid)
+            for sm in rec["supporting_models"]:
+                if sm not in match["supporting_models"]:
+                    match["supporting_models"].append(sm)
+            for metric_k in ("max_3d_diameter_mm", "volume_cc", "mean_hu", "slice_index", "bbox_xyz"):
+                if match.get(metric_k) is None and rec.get(metric_k) is not None:
+                    match[metric_k] = rec[metric_k]
+            if _ver_rank(rec["verifier_status"]) > _ver_rank(str(match.get("verifier_status") or "")):
+                match["verifier_status"] = rec["verifier_status"]
+                match["consensus_tier"] = (
+                    "LIKELY_ARTIFACT_QUARANTINED"
+                    if rec["verifier_status"] == "LIKELY_ARTIFACT"
+                    else ("VERIFIED_FINDING" if rec["verifier_status"] == "VERIFIED_FINDING" else "INDETERMINATE_NEEDS_REVIEW")
+                )
+            if match.get("calibrated_confidence") is None and rec.get("calibrated_confidence") is not None:
+                match["calibrated_confidence"] = rec["calibrated_confidence"]
+
+    cleaned_out: List[Dict[str, Any]] = []
+    for cl in clusters:
+        cl.pop("_org_bucket", None)
+        cl.pop("_family", None)
+        cl.pop("bbox_xyz", None)
+        cleaned_out.append(cl)
+    return {"canonical_findings": cleaned_out, "id_alias_map": id_alias_map}

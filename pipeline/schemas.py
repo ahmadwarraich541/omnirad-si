@@ -299,6 +299,7 @@ class CandidateVerificationResult:
     verifier_raw_score: Optional[float] = None
     thinking_trace: Optional[str] = None
     latency_sec: float = 0.0
+    raw_output_preview: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.verifier_status not in VALID_VERIFIER_STATUSES:
@@ -323,6 +324,9 @@ class CandidateVerificationResult:
             ),
             thinking_trace=str(payload["thinking_trace"]) if payload.get("thinking_trace") is not None else None,
             latency_sec=float(payload.get("latency_sec", 0.0)),
+            raw_output_preview=(
+                str(payload["raw_output_preview"]) if payload.get("raw_output_preview") is not None else None
+            ),
         )
 
 

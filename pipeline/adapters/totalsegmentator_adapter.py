@@ -256,6 +256,89 @@ class TotalSegmentatorAdapter:
             pass
 
 
+def split_bilateral_breast_mask(mask_3d: Any) -> Tuple[Any, List[str]]:
+    """
+    Convert a TotalSegmentator `breasts` 3D mask into canonical IDs `19` (`breast_left`) and
+    `20` (`breast_right`) in RAS `(X: L->R, Y: P->A, Z: I->S)`:
+      - If labels `{1, 2}` both exist: maps `1 -> 19` and `2 -> 20`.
+      - If single-label bilateral (`> 0` only, e.g., `breast.nii.gz`): splits along the
+        anatomical volume X midline `nx / 2.0` (with foreground X-centroid fallback when FOV
+        is off-center so voxels never collapse into one side).
+    Supports both NumPy arrays and pure-Python nested 3D lists.
+    """
+    try:
+        import numpy as np
+
+        arr = np.asarray(mask_3d, dtype=np.int32)
+        if arr.ndim != 3:
+            raise ValueError(f"Expected 3D breast mask, got shape {arr.shape}.")
+        out = np.zeros_like(arr, dtype=np.int32)
+        uniq = {int(v) for v in np.unique(arr) if int(v) > 0}
+        if not uniq:
+            return out, []
+        if 1 in uniq and 2 in uniq:
+            out[arr == 1] = 19
+            out[arr == 2] = 20
+        else:
+            fg_xs = np.nonzero(arr > 0)[0]
+            vol_mid = float(arr.shape[0]) / 2.0
+            has_left = bool((fg_xs < vol_mid).any())
+            has_right = bool((fg_xs >= vol_mid).any())
+            split_x = vol_mid if (has_left and has_right) else float(fg_xs.mean())
+            x_idx = np.arange(arr.shape[0], dtype=np.float32)[:, None, None]
+            fg = arr > 0
+            out[fg & (x_idx < split_x)] = 19
+            out[fg & (x_idx >= split_x)] = 20
+        mapped = sorted(
+            DEFAULT_ORGAN_ID_TO_NAME[int(i)] for i in np.unique(out) if int(i) in (19, 20)
+        )
+        return out, mapped
+    except ImportError:
+        nx = len(mask_3d)
+        ny = len(mask_3d[0]) if nx else 0
+        nz = len(mask_3d[0][0]) if ny else 0
+        out_py = [[[0 for _ in range(nz)] for _ in range(ny)] for _ in range(nx)]
+        fg_coords: List[int] = []
+        uniq_py = set()
+        for x in range(nx):
+            for y in range(ny):
+                for z in range(nz):
+                    val = int(mask_3d[x][y][z])
+                    if val > 0:
+                        uniq_py.add(val)
+                        fg_coords.append(x)
+        if not uniq_py:
+            return out_py, []
+        if 1 in uniq_py and 2 in uniq_py:
+            for x in range(nx):
+                for y in range(ny):
+                    for z in range(nz):
+                        val = int(mask_3d[x][y][z])
+                        if val == 1:
+                            out_py[x][y][z] = 19
+                        elif val == 2:
+                            out_py[x][y][z] = 20
+        else:
+            vol_mid = float(nx) / 2.0
+            has_l = any(x < vol_mid for x in fg_coords)
+            has_r = any(x >= vol_mid for x in fg_coords)
+            split_x = vol_mid if (has_l and has_r) else (sum(fg_coords) / float(len(fg_coords)))
+            for x in range(nx):
+                cid = 19 if float(x) < split_x else 20
+                for y in range(ny):
+                    for z in range(nz):
+                        if int(mask_3d[x][y][z]) > 0:
+                            out_py[x][y][z] = cid
+        mapped_py = set()
+        for x in range(nx):
+            for y in range(ny):
+                for z in range(nz):
+                    v = out_py[x][y][z]
+                    if v in (19, 20):
+                        mapped_py.add(DEFAULT_ORGAN_ID_TO_NAME[v])
+        return out_py, sorted(mapped_py)
+
+
 def segment_breasts_subtask(
     input_nifti_path: str | Path,
     output_path: str | Path,
@@ -309,30 +392,58 @@ def segment_breasts_subtask(
             nr_thr_saving=1,
         )
         breast_canon = None
+        found_files: List[str] = []
         if out_p.is_dir():
-            for fname, cid in (("breast_left.nii.gz", 19), ("breast_right.nii.gz", 20), ("left_breast.nii.gz", 19), ("right_breast.nii.gz", 20)):
+            found_files = sorted(p.name for p in out_p.iterdir())
+            for fname, cid in (
+                ("breast_left.nii.gz", 19),
+                ("breast_right.nii.gz", 20),
+                ("left_breast.nii.gz", 19),
+                ("right_breast.nii.gz", 20),
+            ):
                 fpath = out_p / fname
                 if fpath.is_file():
                     m_arr = np.asarray(nib.load(str(fpath)).dataobj) > 0
                     if breast_canon is None:
                         breast_canon = np.zeros(m_arr.shape, dtype=np.int32)
                     breast_canon[m_arr] = cid
+
+            if breast_canon is None:
+                # Fallback: bilateral single-file mask (`breast.nii.gz`, `breasts.nii.gz`, or any emitted NIfTI)
+                nii_candidates: List[Path] = []
+                for preferred in ("breast.nii.gz", "breasts.nii.gz", "breast.nii", "breasts.nii"):
+                    cand_p = out_p / preferred
+                    if cand_p.is_file():
+                        nii_candidates.append(cand_p)
+                if not nii_candidates:
+                    nii_candidates = sorted(
+                        p for p in out_p.iterdir()
+                        if p.is_file() and (p.name.lower().endswith(".nii.gz") or p.name.lower().endswith(".nii"))
+                    )
+                for npath in nii_candidates:
+                    raw_arr = np.asarray(nib.load(str(npath)).dataobj, dtype=np.int32)
+                    if (raw_arr > 0).any():
+                        breast_canon, _ = split_bilateral_breast_mask(raw_arr)
+                        break
         elif hasattr(raw_out, "dataobj") or out_p.is_file():
             arr = np.asarray(raw_out.dataobj if hasattr(raw_out, "dataobj") else nib.load(str(out_p)).dataobj, dtype=np.int32)
-            breast_canon = np.zeros_like(arr, dtype=np.int32)
-            # In standard multi-label breast output: 1 -> left/right, 2 -> contralateral
-            breast_canon[arr == 1] = 19
-            breast_canon[arr == 2] = 20
+            if (arr > 0).any():
+                breast_canon, _ = split_bilateral_breast_mask(arr)
 
-        if breast_canon is None:
+        if breast_canon is None or not (breast_canon > 0).any():
+            detail_msg = (
+                "TotalSegmentator `breasts` ran but returned no non-empty breast masks "
+                f"(files found: {found_files})."
+            )
             flag = UnableToAssessFlag(
                 region="thorax_breast_axilla",
                 reason_code="UNSEGMENTED_ANATOMY",
-                detail="TotalSegmentator `breasts` ran but returned no breast masks.",
+                detail=detail_msg,
             )
             return existing_canonical_atlas, {
                 "status": "EMPTY_OUTPUT",
                 "task": "breasts",
+                "found_files": found_files,
                 "organs_mapped": [],
                 "unable_to_assess": flag.to_dict(),
             }

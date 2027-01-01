@@ -390,6 +390,12 @@ def cleanup_native_cache(cache_dir_or_ref: Optional[str | Path | NativeVolumeRef
     p = Path(cache_dir_or_ref)
     if p.exists():
         shutil.rmtree(p, ignore_errors=True)
+        parent = p.parent
+        try:
+            if parent.name in {"native_cache", "omnirad_native_cache"} and parent.is_dir() and not any(parent.iterdir()):
+                shutil.rmtree(parent, ignore_errors=True)
+        except OSError:
+            pass
         return not p.exists()
     return False
 

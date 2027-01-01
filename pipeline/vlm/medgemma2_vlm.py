@@ -1004,7 +1004,7 @@ class MedGemma2VLM(Base3DCTModel):
             slice_pairs=pairs,
             prompt_text=prompt,
             anatomical_context=anatomical_context,
-            max_new_tokens=320,
+            max_new_tokens=224,
             generate_fn=generate_fn,
         )
         res = parse_candidate_verification_output(
@@ -1027,6 +1027,7 @@ class MedGemma2VLM(Base3DCTModel):
                 verifier_raw_score=res.verifier_raw_score,
                 thinking_trace=thinking_trace,
                 latency_sec=res.latency_sec,
+                raw_output_preview=res.raw_output_preview,
             )
         return res
 
@@ -1206,9 +1207,8 @@ class MedGemma2VLM(Base3DCTModel):
                         "summary_text": fallback_summary,
                     }
                 )
-                narrative_sections.append(
-                    f"[{reg_key.upper()} — Unsegmented Regional Review (Unverified)]\n{fallback_summary}"
-                )
+                # Keep unverified regional fallback reviews strictly out of `synthesized_regional_narrative`
+                # so they route exclusively to the Quarantined Unverified VLM Notes box (no leakage/duplication).
 
             region_summaries[reg_key] = {
                 "selected_count": len(selected_cands),
@@ -1221,12 +1221,14 @@ class MedGemma2VLM(Base3DCTModel):
                 "pass_slice_ceiling": pass_budget,
                 "fallback_review_executed": bool(fallback_summary is not None),
             }
-            if reg_verified or reg_artifact or reg_indet:
+            if reg_verified:
                 region_lines = []
                 for c in selected_cands:
                     v = verifications_by_id.get(c.finding_id) or {}
+                    if str(v.get("verifier_status") or "").upper() != "VERIFIED_FINDING":
+                        continue
                     region_lines.append(
-                        f"- [{c.finding_id} | {v.get('verifier_status')}] {v.get('clinical_description', '')}"
+                        f"- [#{c.finding_id}] {v.get('clinical_description', '')}"
                     )
                 if region_lines:
                     narrative_sections.append(f"[{reg_key.upper()} — Verified Candidates]\n" + "\n".join(region_lines))
@@ -1254,17 +1256,17 @@ DEFAULT_VLM_CEILINGS_PATH = Path(__file__).resolve().parents[2] / "config" / "vl
 _BUILTIN_VLM_CEILINGS: Dict[str, Dict[str, Dict[str, Any]]] = {
     "colab_t4": {
         "70": {
-            "max_slices_per_pass": 32,
+            "max_slices_per_pass": 12,
             "max_candidates_per_region": 8,
             "slab_slices_per_candidate": 5,
             "regional_context_slices": 8,
             "safe_headroom_ratio": 0.88,
         },
         "140": {
-            "max_slices_per_pass": 16,
+            "max_slices_per_pass": 6,
             "max_candidates_per_region": 6,
             "slab_slices_per_candidate": 3,
-            "regional_context_slices": 6,
+            "regional_context_slices": 4,
             "safe_headroom_ratio": 0.88,
         },
     },
@@ -1342,26 +1344,24 @@ def load_vlm_ceiling_spec(
 
 
 def build_candidate_verifier_prompt(candidate: CandidateFinding, clinical_indication: str = "") -> str:
-    """Build a strict JSON-output verification prompt anchored to immutable deterministic Python metrics."""
+    """Build a strict compact raw-JSON verification prompt anchored to immutable Python metrics."""
     diam_str = f"{candidate.max_3d_diameter_mm:.1f} mm" if candidate.max_3d_diameter_mm is not None else "N/A"
     vol_str = f"{candidate.volume_cc:.2f} cc" if candidate.volume_cc is not None else "N/A"
     hu_str = f"{candidate.mean_hu:.1f} HU" if candidate.mean_hu is not None else "N/A"
     return (
-        f"You are verifying a SINGLE 3D CT candidate finding (do NOT invent new measurements).\n"
-        f"Clinical indication: {clinical_indication or 'CT diagnostic review'}.\n"
-        f"Candidate ID: {candidate.finding_id}\n"
-        f"Region: {candidate.region}\n"
-        f"Type: {candidate.finding_type}\n"
-        f"Anatomical location: {candidate.anatomical_location}\n"
-        f"Source detector: {candidate.source_detector}\n"
-        f"IMMUTABLE_PYTHON_METRICS (DO NOT ALTER OR OVERWRITE): diameter={diam_str}, volume={vol_str}, mean_hu={hu_str}.\n"
-        "Inspect the multi-window RGB slab centered on this candidate and return ONLY a single valid JSON object:\n"
-        '{"verdict": "VERIFIED_FINDING" | "LIKELY_ARTIFACT" | "INDETERMINATE", '
+        f"Verify ONE 3D CT candidate. Do NOT invent measurements.\n"
+        f"Indication: {clinical_indication or 'CT review'}.\n"
+        f"Candidate ID: {candidate.finding_id} | Region: {candidate.region} | Type: {candidate.finding_type} | "
+        f"Location: {candidate.anatomical_location} | Detector: {candidate.source_detector}.\n"
+        f"IMMUTABLE_METRICS: diameter={diam_str}, volume={vol_str}, mean_hu={hu_str}.\n"
+        "Output ONLY a single compact raw JSON object. NO markdown fences, NO prose before or after JSON. "
+        "Keep clinical_description under 35 words.\n"
+        '{"verifier_status": "VERIFIED_FINDING" | "LIKELY_ARTIFACT" | "INDETERMINATE", '
         '"artifact_subtype": null | "pulmonary_vessel" | "excreted_renal_contrast" | "partial_volume" | '
         '"fibroglandular_parenchyma" | "vascular_enhancement" | "pelvic_bladder_overlap" | '
         '"beam_hardening_or_motion", '
-        '"verifier_raw_score": 0.0, '
-        '"clinical_description": "concise English radiological phrasing without inventing measurements"}'
+        '"confidence": 0.0, '
+        '"clinical_description": "concise English phrasing, max 35 words"}'
     )
 
 
@@ -1398,6 +1398,70 @@ def _extract_first_json_object(text: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _extract_json_or_kv_fallback(text: str) -> Optional[Dict[str, Any]]:
+    """
+    Hardened parser attempting:
+      1. Standard / fenced / balanced-brace JSON extraction.
+      2. Truncated-JSON closing repair (missing closing quote/brace from token cap).
+      3. Key-value regex extraction for `verifier_status`/`verdict`, `artifact_subtype`,
+         `confidence`/`verifier_raw_score`, and `clinical_description`.
+    """
+    parsed = _extract_first_json_object(text)
+    if parsed is not None:
+        return parsed
+
+    cleaned = re.sub(r"```(?:json)?", "", str(text or ""), flags=re.IGNORECASE).replace("```", "").strip()
+    # 2. Truncated JSON repair
+    if "{" in cleaned:
+        frag = cleaned[cleaned.find("{") :].rstrip(", \n\t")
+        for suffix in ('"}', '"} }', "}", 'null}'):
+            try:
+                cand_obj = json.loads(frag + suffix)
+                if isinstance(cand_obj, dict) and (
+                    "verifier_status" in cand_obj or "verdict" in cand_obj
+                ):
+                    return cand_obj
+            except json.JSONDecodeError:
+                continue
+
+    # 3. Structured key-value regex fallback
+    out: Dict[str, Any] = {}
+    m_stat = re.search(
+        r'"?(?:verifier_status|verdict)"?\s*[:=]\s*"?(VERIFIED_FINDING|LIKELY_ARTIFACT|INDETERMINATE|VERIFIED|ARTIFACT)"?',
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    if m_stat:
+        out["verifier_status"] = m_stat.group(1).upper()
+        m_art = re.search(
+            r'"?(?:artifact_subtype|artifact_reason)"?\s*[:=]\s*(null|"?[a-zA-Z0-9_\- ]+"?)',
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        if m_art:
+            raw_a = m_art.group(1).strip().strip('"')
+            out["artifact_subtype"] = None if raw_a.lower() == "null" else raw_a
+        m_conf = re.search(
+            r'"?(?:confidence|verifier_raw_score|score)"?\s*[:=]\s*(-?\d+(?:\.\d+)?)',
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        if m_conf:
+            try:
+                out["confidence"] = float(m_conf.group(1))
+            except ValueError:
+                pass
+        m_desc = re.search(
+            r'"?(?:clinical_description|description)"?\s*[:=]\s*"([^"\n}]*)',
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        if m_desc and m_desc.group(1).strip():
+            out["clinical_description"] = m_desc.group(1).strip()
+        return out
+    return None
+
+
 def parse_candidate_verification_output(
     raw_text: str,
     candidate: CandidateFinding,
@@ -1408,12 +1472,13 @@ def parse_candidate_verification_output(
 ) -> CandidateVerificationResult:
     """
     Strictly parse MedGemma 2 candidate-verifier JSON into `CandidateVerificationResult`.
-    - Malformed or unrecognized verdicts default safely to `INDETERMINATE`.
+    - Malformed or unrecognized verdicts default safely to `INDETERMINATE` and capture a
+      truncated `raw_output_preview` (first 300 chars) for live diagnostics.
     - Any hallucinated numeric measurement fields returned by the VLM are discarded;
       `CandidateFinding` remains immutable.
     """
     cleaned, thinking_trace = strip_thinking_channel(str(raw_text or ""))
-    payload = _extract_first_json_object(cleaned)
+    payload = _extract_json_or_kv_fallback(cleaned)
 
     if payload is None:
         return CandidateVerificationResult(
@@ -1429,6 +1494,7 @@ def parse_candidate_verification_output(
             verifier_raw_score=None,
             thinking_trace=thinking_trace,
             latency_sec=float(latency_sec),
+            raw_output_preview=cleaned[:300] if cleaned else "",
         )
 
     raw_verdict = str(payload.get("verdict") or payload.get("verifier_status") or "").strip().upper()

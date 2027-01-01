@@ -467,3 +467,38 @@ def derive_input_gate_unable_flags(
         )
 
     return flags
+
+
+def reconcile_contrast_phase_unable_flags(
+    unable_flags: Sequence[Any],
+    resolved_contrast_phase: Optional[str],
+) -> List[Dict[str, Any]]:
+    """
+    Remove contradictory `CONTRAST_PHASE_INCOMPATIBLE` flags once HU-based phase inference
+    confirms a contrast-enhanced acquisition (`portal_venous`, `arterial`, `venous`, `delayed`).
+    Retains the flag when HU phase detection confirms `non_contrast`/`unenhanced`/`plain`
+    or remains indeterminate without contrast confirmation.
+    """
+    phase_l = str(resolved_contrast_phase or "").strip().lower()
+    is_non_contrast = any(tok in phase_l for tok in ("non_contrast", "non-contrast", "unenhanced", "plain"))
+    is_enhanced = (not is_non_contrast) and any(
+        tok in phase_l
+        for tok in ("portal", "venous", "arterial", "delayed", "nephrographic", "excretory", "contrast")
+    )
+
+    reconciled: List[Dict[str, Any]] = []
+    seen_keys = set()
+    for item in unable_flags or ():
+        d = item.to_dict() if hasattr(item, "to_dict") else (dict(item) if isinstance(item, dict) else {})
+        if not d:
+            continue
+        reason = str(d.get("reason_code") or "").strip().upper()
+        region = str(d.get("region") or "").strip().lower()
+        if reason == "CONTRAST_PHASE_INCOMPATIBLE" and is_enhanced:
+            continue
+        dedup_key = (region, reason)
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+        reconciled.append(d)
+    return reconciled

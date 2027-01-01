@@ -58,7 +58,7 @@ class TestV40Sprint3RegionalVerifier(unittest.TestCase):
         h24_70 = load_vlm_ceiling_spec("hospital_24gb", 70)
         h24_140 = load_vlm_ceiling_spec("hospital_24gb", 140)
 
-        self.assertEqual(t4_70["max_slices_per_pass"], 32)
+        self.assertEqual(t4_70["max_slices_per_pass"], 12)
         self.assertEqual(t4_70["max_candidates_per_region"], 8)
         self.assertEqual(t4_70["vision_chunk_size"], 1)
         self.assertLess(t4_140["max_slices_per_pass"], t4_70["max_slices_per_pass"])
