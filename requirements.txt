@@ -1,0 +1,32 @@
+# =============================================================================
+# Clinical CT Decision-Support Co-Pilot (v3.1 — Commercial-Clean Production)
+# Note: On Google Colab, lock preinstalled numpy/torch/torchvision via
+# /content/pip_constraints.txt to prevent C-extension ABI mismatches.
+# =============================================================================
+
+monai[nibabel,pydicom,skimage]>=1.4.0
+monailabel>=0.8.5
+nnunetv2
+TotalSegmentator
+nibabel
+pydicom>=2.4.0
+highdicom>=0.22.0
+dicomweb-client>=0.59.0
+SimpleITK>=2.3.0
+numpy
+scipy
+scikit-image
+Pillow
+pydantic>=2.0
+reportlab>=4.0
+hydra-core
+omegaconf
+einops
+timm
+huggingface_hub
+transformers>=4.51.0
+accelerate
+bitsandbytes
+streamlit
+requests
+merlin-vlm

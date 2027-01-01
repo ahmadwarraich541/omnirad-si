@@ -1,0 +1,9 @@
+{
+  "artifact_id": "v4_default_uncalibrated",
+  "schema_version": "4.0.0",
+  "status": "UNCALIBRATED",
+  "calibration_sample_n": 0,
+  "created_utc": "2026-12-26T00:00:00Z",
+  "notes": "Wave 1 initial calibration artifact: passes raw detector/verifier scores through explicitly as UNCALIBRATED (n=0) with zero fabricated probabilities until fitted on a local retrospective validation cohort.",
+  "tables": {}
+}
