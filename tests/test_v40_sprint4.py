@@ -78,6 +78,8 @@ class TestV40Sprint4CalibrationAndEvidence(unittest.TestCase):
                     method=method,
                     artifact_id=f"cohort_{method}",
                     min_samples=5,
+                    min_positives=4,
+                    k_folds=4,
                     output_path=art_path,
                 )
                 self.assertEqual(art["status"], "CALIBRATED")

@@ -13,6 +13,8 @@ from .paths import (
 )
 from .profiles import (
     COMPUTE_PROFILES,
+    ORCHESTRATOR_MODEL_CHOICES,
+    ORCHESTRATOR_MODEL_E4B,
     HardwareProfileSpec,
     get_compute_profile,
     route_3d_vlm_models,
@@ -28,6 +30,8 @@ __all__ = [
     "DataPaths",
     "HardwareProfileSpec",
     "NNUNetPaths",
+    "ORCHESTRATOR_MODEL_CHOICES",
+    "ORCHESTRATOR_MODEL_E4B",
     "ProjectConfig",
     "WeightPaths",
     "get_compute_profile",

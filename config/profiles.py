@@ -15,6 +15,13 @@ from typing import Any, Dict, Optional, Tuple
 
 
 DEFAULT_MEDGEMMA2_E4B_MODEL_ID = "google/medgemma-2-E4B-it"
+DEFAULT_MEDGEMMA2_26B_MOE_MODEL_ID = "google/medgemma-2-26B-A4B-it"
+ORCHESTRATOR_MODEL_E4B = "e4b"
+ORCHESTRATOR_MODEL_26B_MOE = "26b_moe"
+ORCHESTRATOR_MODEL_CHOICES: Tuple[str, ...] = (
+    ORCHESTRATOR_MODEL_E4B,
+    ORCHESTRATOR_MODEL_26B_MOE,
+)
 DEFAULT_PILLAR0_HEAD_CT_MODEL_ID = "YalaLab/Pillar0-HeadCT"
 DEFAULT_MERLIN_MODEL_ID = "stanfordmimi/Merlin"
 DEFAULT_VISTA3D_CT_MODEL_ID = "nvidia/NV-Segment-CT"  # Strictly MONAI Label annotation tool only
@@ -47,6 +54,8 @@ class HardwareProfileSpec:
     auto_clean_native_cache: bool = True
     enable_breasts_subtask_on_cap: bool = True
     enable_monai_lung_nodule_detector: bool = True
+    allow_26b_orchestrator: bool = False
+    orchestrator_26b_model_id: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -78,6 +87,8 @@ COMPUTE_PROFILES: Dict[str, HardwareProfileSpec] = {
         coarse_atlas_spacing_mm=2.0,
         enable_dual_resolution=True,
         auto_clean_native_cache=True,
+        allow_26b_orchestrator=False,
+        orchestrator_26b_model_id=None,
     ),
     "hospital_24gb": HardwareProfileSpec(
         name="hospital_24gb",
@@ -104,6 +115,8 @@ COMPUTE_PROFILES: Dict[str, HardwareProfileSpec] = {
         coarse_atlas_spacing_mm=2.0,
         enable_dual_resolution=True,
         auto_clean_native_cache=False,
+        allow_26b_orchestrator=True,
+        orchestrator_26b_model_id=DEFAULT_MEDGEMMA2_26B_MOE_MODEL_ID,
     ),
 }
 

@@ -196,6 +196,7 @@ def build_evidence_registry(
     organ_panel: Optional[Dict[str, Any]] = None,
     primary_measurement: Optional[Dict[str, Any]] = None,
     calibration_adapter: Optional[CalibrationAdapter] = None,
+    longitudinal_comparison: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Build a deterministic lookup registry mapping every valid finding ID and organ/biomarker
@@ -460,6 +461,66 @@ def build_evidence_registry(
                 calibrated_confidence=None,
             )
             _register(link, pname, _extract_tokens(pname), is_organ_only=("hemorrhage" not in pname.lower()), cal_dict=cal_obj_d, extra_numbers=[v for v in (vol, diam) if v is not None])
+
+    # 5. Longitudinal Comparison deltas (enrich existing 3D entries & register RESOLVED prior findings)
+    if isinstance(longitudinal_comparison, dict):
+        for idx, d in enumerate(longitudinal_comparison.get("deltas") or (), start=1):
+            if not isinstance(d, dict):
+                continue
+            status_l = str(d.get("status") or "").upper()
+            cur_fid = str(d.get("current_finding_id") or "").strip()
+            pri_fid = str(d.get("prior_finding_id") or "").strip()
+            org = str(d.get("organ") or "unspecified")
+            lat = str(d.get("laterality") or "")
+            cat = str(d.get("finding_category") or "finding")
+            extra_nums = [
+                v for v in (
+                    d.get("current_diameter_mm"),
+                    d.get("prior_diameter_mm"),
+                    d.get("diameter_delta_mm"),
+                    d.get("diameter_delta_pct"),
+                    d.get("current_volume_cc"),
+                    d.get("prior_volume_cc"),
+                    d.get("volume_delta_cc"),
+                    d.get("volume_delta_pct"),
+                )
+                if v is not None
+            ]
+            # Enrich matching existing 3D entry's numbers set without overwriting it
+            if cur_fid and cur_fid in evidence_by_id:
+                for ent in entries:
+                    if ent["finding_id"] == cur_fid:
+                        for nv in extra_nums:
+                            ent["numbers"].add(round(float(nv), 1))
+                        if status_l:
+                            ent["keywords"].add(status_l.lower())
+                        break
+                continue
+            fid = cur_fid or pri_fid or f"long_{idx:02d}"
+            if fid in evidence_by_id:
+                continue
+            meas_val = (
+                float(d["current_diameter_mm"]) if d.get("current_diameter_mm") is not None
+                else (float(d["prior_diameter_mm"]) if d.get("prior_diameter_mm") is not None else None)
+            )
+            cal_obj_l = cal.calibrate("longitudinal_comparison", cat, None, is_deterministic_rule=True).to_dict()
+            link = EvidenceLink(
+                finding_id=fid,
+                region=_infer_region_from_text(f"{org} {cat}"),
+                series_uid=str(series_uid),
+                z_slice=None,
+                mask_id=fid,
+                measurement_value=meas_val,
+                measurement_unit="mm" if meas_val is not None else None,
+                mean_hu=None,
+                source_detector="longitudinal_comparison",
+                verifier_status="VERIFIED_FINDING" if status_l in {"RESOLVED", "ENLARGING", "REGRESSING", "STABLE", "NEW"} else "INDETERMINATE",
+                calibrated_confidence=None,
+            )
+            kw = _extract_tokens(f"{org} {lat} {cat.replace('_', ' ')} {status_l.lower()}")
+            if status_l:
+                kw.add(status_l.lower())
+            _register(link, f"longitudinal {status_l} {lat} {org} {cat}", kw, is_organ_only=False, cal_dict=cal_obj_l, extra_numbers=extra_nums)
 
     return {
         "evidence_by_id": evidence_by_id,
@@ -805,5 +866,6 @@ def enforce_evidence_gate(
         "dropped_count": gate_res.dropped_count,
         "evidence_link_count": len(unique_links),
         "violation_reasons": list(gate_res.violation_reasons),
+        "calibrated_by_id": dict(registry.get("calibrated_by_id") or {}),
     }
     return gated, gate_res

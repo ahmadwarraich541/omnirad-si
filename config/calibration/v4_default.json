@@ -1,9 +1,16 @@
 {
   "artifact_id": "v4_default_uncalibrated",
-  "schema_version": "4.0.0",
+  "schema_version": "4.1.0",
   "status": "UNCALIBRATED",
   "calibration_sample_n": 0,
-  "created_utc": "2026-12-26T00:00:00Z",
-  "notes": "Wave 1 initial calibration artifact: passes raw detector/verifier scores through explicitly as UNCALIBRATED (n=0) with zero fabricated probabilities until fitted on a local retrospective validation cohort.",
+  "default_operating_point": "balanced_youden",
+  "valid_operating_points": [
+    "balanced_youden",
+    "high_sensitivity_screening",
+    "high_specificity_triage"
+  ],
+  "min_positives_required": 15,
+  "created_utc": "2027-01-01T00:00:00Z",
+  "notes": "Wave 2 initial calibration artifact: passes raw detector/verifier scores through explicitly as UNCALIBRATED (n=0) with zero fabricated probabilities or thresholds until cross-fitted on a local retrospective validation cohort with >=15 positive cases per class.",
   "tables": {}
 }

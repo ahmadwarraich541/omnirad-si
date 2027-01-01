@@ -637,6 +637,10 @@ if PYDANTIC_AVAILABLE:
         evidence_linked_sentences: List[Dict[str, Any]] = Field(default_factory=list)
         unverified_vlm_notes: List[Dict[str, Any]] = Field(default_factory=list)
         evidence_gate: Dict[str, Any] = Field(default_factory=dict)
+        calibration_metadata: Dict[str, Any] = Field(default_factory=dict)
+        clinical_context: Dict[str, Any] = Field(default_factory=dict)
+        longitudinal_comparison: Dict[str, Any] = Field(default_factory=dict)
+        dictation_addendum: Dict[str, Any] = Field(default_factory=dict)
 
         @model_validator(mode="after")
         def _sync_technique_and_signoff(self) -> "StructuredRadiologyReport":

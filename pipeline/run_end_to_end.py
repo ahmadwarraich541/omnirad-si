@@ -33,21 +33,33 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from config import COMPUTE_PROFILES, get_compute_profile, load_config, route_clinical_module
+from config import (
+    COMPUTE_PROFILES,
+    ORCHESTRATOR_MODEL_CHOICES,
+    ORCHESTRATOR_MODEL_E4B,
+    get_compute_profile,
+    load_config,
+    route_clinical_module,
+)
 from pipeline.adapters import NNUNetV2TaskAdapter, TotalSegmentatorAdapter
 from pipeline.adapters.totalsegmentator_adapter import (
     segment_breasts_subtask,
     should_enable_breasts_subtask,
 )
 from pipeline.audit_logger import QMSAuditLogger, compute_model_checksum
-from pipeline.calibration import CalibrationAdapter
+from pipeline.calibration import CalibrationAdapter, VALID_OPERATING_POINTS
+from pipeline.attribute_embedder import finding_dict_to_attribute_record
+from pipeline.clinical_context import ingest_clinical_context
 from pipeline.evidence_gate import build_evidence_registry, enforce_evidence_gate
+from pipeline.longitudinal_compare import compare_longitudinal_dicom, compare_longitudinal_report_only
 from pipeline.detectors import (
+    CoarseGlobalMultiLabelDetector,
     DeterministicHUCandidateDetector,
     LymphNode3DDetectorPlugin,
     MonaiLungNodule3DDetector,
     run_unified_detector_queue,
 )
+from pipeline.detectors.coarse_global_ml_decoder import extract_pooled_coarse_features
 from pipeline.detectors.hu_candidate_adapter import deduplicate_canonical_findings
 from pipeline.resource_guard import (
     configure_runtime_efficiency,
@@ -101,9 +113,13 @@ from pipeline.report_drafter import (
     validate_structured_report_dict,
     verify_report_consistency,
 )
-from pipeline.report_exporter import export_draft_reports, generate_finding_visual_gallery
+from pipeline.report_exporter import (
+    export_draft_reports,
+    generate_finding_visual_gallery,
+    reconcile_gallery_finding_ids,
+)
 from pipeline.segment_measure import REGION_PATHOLOGY_PANELS, compute_mask_measurements, save_mask_nifti
-from pipeline.stage1_anatomy import run_stage1_anatomy
+from pipeline.stage1_anatomy import merge_canonical_organ_atlases, run_stage1_anatomy
 from pipeline.stage2_detection import run_stage2_detection
 from pipeline.stage3_segmentation import run_stage3_segmentation
 from pipeline.stage4_classification import run_stage4_classification
@@ -350,6 +366,15 @@ def run_end_to_end_pipeline(
     disable_vlm_verifier: bool = False,
     strict_evidence_gate: bool = False,
     calibration_artifact: Optional[str | Path] = None,
+    operating_point: str = "balanced_youden",
+    fhir_json: Optional[str | Path] = None,
+    lab_pdf: Optional[str | Path] = None,
+    prior_report: Optional[str | Path] = None,
+    prior_dicom: Optional[str | Path] = None,
+    allow_affine_fallback: bool = False,
+    enable_orchestrator: bool = False,
+    orchestrator_model: str = ORCHESTRATOR_MODEL_E4B,
+    dictation_audio: Optional[str | Path] = None,
 ) -> Dict[str, Path]:
     """Execute the OmniRad SI v4.0 / v3.1 3D CT Co-Pilot pipeline with guaranteed native-cache cleanup."""
     profile_spec = get_compute_profile(profile)
@@ -404,6 +429,15 @@ def run_end_to_end_pipeline(
             disable_vlm_verifier=disable_vlm_verifier,
             strict_evidence_gate=strict_evidence_gate,
             calibration_artifact=calibration_artifact,
+            operating_point=operating_point,
+            fhir_json=fhir_json,
+            lab_pdf=lab_pdf,
+            prior_report=prior_report,
+            prior_dicom=prior_dicom,
+            allow_affine_fallback=allow_affine_fallback,
+            enable_orchestrator=enable_orchestrator,
+            orchestrator_model=orchestrator_model,
+            dictation_audio=dictation_audio,
         )
 
 
@@ -447,6 +481,15 @@ def _run_end_to_end_pipeline_impl(
     disable_vlm_verifier: bool = False,
     strict_evidence_gate: bool = False,
     calibration_artifact: Optional[str | Path] = None,
+    operating_point: str = "balanced_youden",
+    fhir_json: Optional[str | Path] = None,
+    lab_pdf: Optional[str | Path] = None,
+    prior_report: Optional[str | Path] = None,
+    prior_dicom: Optional[str | Path] = None,
+    allow_affine_fallback: bool = False,
+    enable_orchestrator: bool = False,
+    orchestrator_model: str = ORCHESTRATOR_MODEL_E4B,
+    dictation_audio: Optional[str | Path] = None,
 ) -> Dict[str, Path]:
     """Internal implementation executed inside `managed_native_cache(...)`."""
     import numpy as np
@@ -454,6 +497,7 @@ def _run_end_to_end_pipeline_impl(
 
     cfg = load_config(apply_env=True)
     profile_spec = get_compute_profile(profile)
+    cal_adapter = CalibrationAdapter.from_json_path(calibration_artifact, operating_point=operating_point)
     runtime_eff = configure_runtime_efficiency(profile=profile_spec.name, cuda_active=bool(torch.cuda.is_available()))
     resource_telemetry: List[Dict[str, Any]] = []
     if profile_spec.name in {"colab_t4", "hospital_24gb"} and not torch.cuda.is_available():
@@ -464,6 +508,19 @@ def _run_end_to_end_pipeline_impl(
         )
     route_cfg = route_clinical_module(module=module, profile=profile_spec.name)
     mod_name = route_cfg["module"]
+
+    # v4.1 Sprint 6: Optional lazy orchestrator validation (fail-fast before any model load)
+    orchestrator_inst: Any = None
+    orchestrator_trace_payload: Optional[Dict[str, Any]] = None
+    if enable_orchestrator:
+        from pipeline.orchestrator import ClinicalToolOrchestrator, resolve_orchestrator_model
+
+        resolve_orchestrator_model(profile=profile_spec.name, orchestrator_model=orchestrator_model)
+        orchestrator_inst = ClinicalToolOrchestrator(
+            profile=profile_spec.name,
+            orchestrator_model=orchestrator_model,
+            audit_bucket=resource_telemetry,
+        )
 
     default_prompt = "intracranial hemorrhage" if mod_name == "head_ich" else "liver"
     default_window = "brain" if mod_name == "head_ich" else "soft_tissue"
@@ -481,6 +538,17 @@ def _run_end_to_end_pipeline_impl(
     eff_window = window_preset or default_window
     eff_region = region or default_region
     eff_indication = clinical_indication or default_indication
+
+    # v4.1 Sprint 5: Deterministic-first Clinical Context Ingestion (zero VRAM, lazy PDF)
+    clinical_context_payload: Dict[str, Any] = ingest_clinical_context(
+        indication=eff_indication,
+        fhir_json_path=fhir_json,
+        lab_pdf_path=lab_pdf,
+        prior_report_path=prior_report,
+    )
+    if enable_breasts is None and clinical_context_payload.get("breast_oncology_detected"):
+        enable_breasts = True
+    longitudinal_payload: Dict[str, Any] = {}
 
     pacs_client: Optional[OrthancDICOMwebClient] = None
     if input_scan_path is None:
@@ -511,6 +579,146 @@ def _run_end_to_end_pipeline_impl(
 
     audit_logger = QMSAuditLogger(audit_dir=cfg.data.data_root / "audit")
     ood_gate_path = run_dir / "ood_gate.json"
+    audit_log_path = run_dir / "audit_log.json"
+
+    def _persist_early_audit(status_label: str, error_text: Optional[str] = None) -> None:
+        try:
+            payload: Dict[str, Any] = {
+                "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                "pipeline_version": "4.1.0",
+                "module": mod_name,
+                "profile": profile_spec.name,
+                "runtime_efficiency": runtime_eff,
+                "resource_telemetry": resource_telemetry,
+                "status": status_label,
+            }
+            if error_text:
+                payload["error"] = error_text
+            audit_log_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    try:
+        return _run_end_to_end_pipeline_stages(
+            cfg=cfg,
+            profile_spec=profile_spec,
+            cal_adapter=cal_adapter,
+            runtime_eff=runtime_eff,
+            resource_telemetry=resource_telemetry,
+            route_cfg=route_cfg,
+            mod_name=mod_name,
+            eff_prompt=eff_prompt,
+            eff_window=eff_window,
+            eff_region=eff_region,
+            eff_indication=eff_indication,
+            clinical_context_payload=clinical_context_payload,
+            enable_breasts=enable_breasts,
+            orchestrator_inst=orchestrator_inst,
+            pacs_client=pacs_client,
+            scan_path=scan_path,
+            stem=stem,
+            run_dir=run_dir,
+            run_id=run_id,
+            audit_logger=audit_logger,
+            ood_gate_path=ood_gate_path,
+            audit_log_path=audit_log_path,
+            persist_early_audit=_persist_early_audit,
+            pathology_prompt=pathology_prompt,
+            ground_truth_mask_path=ground_truth_mask_path,
+            enable_merlin=enable_merlin,
+            anonymize_dicom=anonymize_dicom,
+            medgemma_slices=medgemma_slices,
+            min_lesion_cc=min_lesion_cc,
+            medgemma_model_id=medgemma_model_id,
+            study_uid=study_uid,
+            push_pacs=push_pacs,
+            export_dicom_seg=export_dicom_seg,
+            export_dicom_sr=export_dicom_sr,
+            enable_thinking=enable_thinking,
+            max_soft_tokens=max_soft_tokens,
+            enable_sandbox_calcs=enable_sandbox_calcs,
+            multi_series=multi_series,
+            disable_dual_res=disable_dual_res,
+            native_cache_dir=native_cache_dir,
+            detectors=detectors,
+            region_passes=region_passes,
+            max_candidates_per_region=max_candidates_per_region,
+            disable_vlm_verifier=disable_vlm_verifier,
+            strict_evidence_gate=strict_evidence_gate,
+            calibration_artifact=calibration_artifact,
+            fhir_json=fhir_json,
+            lab_pdf=lab_pdf,
+            prior_report=prior_report,
+            prior_dicom=prior_dicom,
+            allow_affine_fallback=allow_affine_fallback,
+            dictation_audio=dictation_audio,
+        )
+    except Exception as exc:
+        reclaim_stage_memory()
+        _persist_early_audit("FAILED_EXCEPTION", f"{type(exc).__name__}: {exc}")
+        raise
+
+
+def _run_end_to_end_pipeline_stages(
+    *,
+    cfg: Any,
+    profile_spec: Any,
+    cal_adapter: Any,
+    runtime_eff: Dict[str, Any],
+    resource_telemetry: List[Dict[str, Any]],
+    route_cfg: Dict[str, Any],
+    mod_name: str,
+    eff_prompt: str,
+    eff_window: str,
+    eff_region: str,
+    eff_indication: str,
+    clinical_context_payload: Dict[str, Any],
+    enable_breasts: Optional[bool],
+    orchestrator_inst: Any,
+    pacs_client: Optional[OrthancDICOMwebClient],
+    scan_path: Path,
+    stem: str,
+    run_dir: Path,
+    run_id: str,
+    audit_logger: QMSAuditLogger,
+    ood_gate_path: Path,
+    audit_log_path: Path,
+    persist_early_audit: Any,
+    pathology_prompt: Optional[str],
+    ground_truth_mask_path: Optional[str | Path],
+    enable_merlin: Optional[bool],
+    anonymize_dicom: bool,
+    medgemma_slices: int,
+    min_lesion_cc: float,
+    medgemma_model_id: Optional[str],
+    study_uid: Optional[str],
+    push_pacs: bool,
+    export_dicom_seg: bool,
+    export_dicom_sr: bool,
+    enable_thinking: bool,
+    max_soft_tokens: Optional[int],
+    enable_sandbox_calcs: bool,
+    multi_series: bool,
+    disable_dual_res: bool,
+    native_cache_dir: Optional[Path],
+    detectors: Optional[str],
+    region_passes: Optional[str],
+    max_candidates_per_region: Optional[int],
+    disable_vlm_verifier: bool,
+    strict_evidence_gate: bool,
+    calibration_artifact: Optional[str | Path],
+    fhir_json: Optional[str | Path],
+    lab_pdf: Optional[str | Path],
+    prior_report: Optional[str | Path],
+    prior_dicom: Optional[str | Path],
+    allow_affine_fallback: bool,
+    dictation_audio: Optional[str | Path],
+) -> Dict[str, Path]:
+    import numpy as np
+    import torch
+
+    orchestrator_trace_payload: Optional[Dict[str, Any]] = None
+    longitudinal_payload: Dict[str, Any] = {}
 
     # -------------------------------------------------------------------------
     # Stage 0a: Multi-Series Study Triage & Primary Series Resolution
@@ -547,8 +755,9 @@ def _run_end_to_end_pipeline_impl(
             triage_priority="REJECTED_OOD",
             numeric_guard_passed=True,
         )
+        _ = persist_early_audit("REJECTED_OOD")
         print(f"[OOD GATE] REJECTED_OOD ({mod_name}): {ood_header.ood_reasons}")
-        return {"run_dir": run_dir, "ood_gate_json": ood_gate_path}
+        return {"run_dir": run_dir, "ood_gate_json": ood_gate_path, "audit_log_json": audit_log_path}
 
     # -------------------------------------------------------------------------
     # Stage 1: MONAI / DICOM Ingestion + HU-Aware OOD Gate
@@ -579,8 +788,9 @@ def _run_end_to_end_pipeline_impl(
             triage_priority="REJECTED_OOD",
             numeric_guard_passed=True,
         )
+        persist_early_audit("REJECTED_OOD")
         print(f"[OOD GATE] REJECTED_OOD after HU verification ({mod_name}): {ood_full.ood_reasons}")
-        return {"run_dir": run_dir, "ood_gate_json": ood_gate_path}
+        return {"run_dir": run_dir, "ood_gate_json": ood_gate_path, "audit_log_json": audit_log_path}
 
     original_input_path = study.metadata.input_path
     native_volume_ref = None
@@ -696,37 +906,41 @@ def _run_end_to_end_pipeline_impl(
             model_id=cfg.weights.pillar0_head_model_id,
             local_dir=cfg.weights.pillar0_head_local_dir,
         )
-        try:
-            p0_pred = p0_adapter.predict_volume(study.volume_hu, clinical_indication=eff_indication)
-            pillar0_dict = p0_pred.to_dict()
-            models_provenance.append({
-                "name": p0_pred.model_name,
-                "version": p0_pred.model_id,
-                "weight_sha256": compute_model_checksum(cfg.weights.pillar0_head_local_dir),
-            })
-        finally:
-            p0_adapter.unload()
-            release_cuda_memory()
-            vram_trace.append(_gpu_vram_snapshot("01_pillar0_unloaded"))
+        with stage_resource_monitor("stage1_pillar0_head", audit_bucket=resource_telemetry):
+            try:
+                p0_pred = p0_adapter.predict_volume(study.volume_hu, clinical_indication=eff_indication)
+                pillar0_dict = p0_pred.to_dict()
+                models_provenance.append({
+                    "name": p0_pred.model_name,
+                    "version": p0_pred.model_id,
+                    "weight_sha256": compute_model_checksum(cfg.weights.pillar0_head_local_dir),
+                })
+            finally:
+                p0_adapter.unload()
+                reclaim_stage_memory()
+                release_cuda_memory()
+                vram_trace.append(_gpu_vram_snapshot("01_pillar0_unloaded"))
 
         ich_nnunet = NNUNetV2TaskAdapter(
             task="head_ich",
             model_dir=cfg.weights.nnunet_models_dir / "head_ich",
         )
-        try:
-            ich_mask_xyz, ich_seg_res = ich_nnunet.segment(study.volume_hu, study.spacing_mm)
-            nnunet_res_dict = ich_seg_res.to_dict()
-            primary_mask_xyz = ich_mask_xyz
-            if ich_mask_xyz is not None and ich_seg_res.detected:
-                save_mask_nifti(ich_mask_xyz, study.affine, run_dir / "mask_head_ich.nii.gz")
-            models_provenance.append({
-                "name": ich_seg_res.model_name,
-                "version": ich_seg_res.status,
-                "weight_sha256": compute_model_checksum(cfg.weights.nnunet_models_dir / "head_ich"),
-            })
-        finally:
-            ich_nnunet.unload()
-            release_cuda_memory()
+        with stage_resource_monitor("stage2_nnunet_head_ich", audit_bucket=resource_telemetry):
+            try:
+                ich_mask_xyz, ich_seg_res = ich_nnunet.segment(study.volume_hu, study.spacing_mm)
+                nnunet_res_dict = ich_seg_res.to_dict()
+                primary_mask_xyz = ich_mask_xyz
+                if ich_mask_xyz is not None and ich_seg_res.detected:
+                    save_mask_nifti(ich_mask_xyz, study.affine, run_dir / "mask_head_ich.nii.gz")
+                models_provenance.append({
+                    "name": ich_seg_res.model_name,
+                    "version": ich_seg_res.status,
+                    "weight_sha256": compute_model_checksum(cfg.weights.nnunet_models_dir / "head_ich"),
+                })
+            finally:
+                ich_nnunet.unload()
+                reclaim_stage_memory()
+                release_cuda_memory()
 
         bp_measurement = compute_mask_measurements(
             binary_mask=primary_mask_xyz if primary_mask_xyz is not None else np.zeros(study.volume_hu.shape, dtype=np.uint8),
@@ -791,18 +1005,20 @@ def _run_end_to_end_pipeline_impl(
             nr_thr_resamp=1,
             nr_thr_saving=1,
         )
-        ts_label_map: Optional[Any] = None
+        ts_total_map: Optional[Any] = None
         if ts_adapter.is_installed() and route_cfg.get("totalsegmentator"):
             nii_in = canonical_ref_nifti if canonical_ref_nifti is not None else Path(study.metadata.input_path)
             if nii_in.is_file():
                 with stage_resource_monitor("stage1_totalseg", audit_bucket=resource_telemetry):
-                    ts_label_map, ts_info = ts_adapter.segment_nifti(
-                        nii_in,
-                        run_dir / "mask_totalseg_total.nii.gz",
-                        target_shape=canonical_shape,
-                    )
-                    ts_adapter.unload()
-                    reclaim_stage_memory()
+                    try:
+                        ts_total_map, ts_info = ts_adapter.segment_nifti(
+                            nii_in,
+                            run_dir / "mask_totalseg_total.nii.gz",
+                            target_shape=canonical_shape,
+                        )
+                    finally:
+                        ts_adapter.unload()
+                        reclaim_stage_memory()
                 models_provenance.append({
                     "name": "TotalSegmentator (Apache-2.0 total)",
                     "version": "total",
@@ -813,6 +1029,7 @@ def _run_end_to_end_pipeline_impl(
         mem_trace.append(release_memory("after_totalsegmentator"))
 
         # v4.0 Sprint 2: Opt-in / auto-triggered TotalSegmentator `breasts` subtask on CAP/oncology
+        ts_breasts_map: Optional[Any] = None
         run_breasts = should_enable_breasts_subtask(
             module=mod_name,
             region=eff_region,
@@ -823,14 +1040,16 @@ def _run_end_to_end_pipeline_impl(
             nii_in_b = canonical_ref_nifti if canonical_ref_nifti is not None else Path(study.metadata.input_path)
             if nii_in_b.is_file():
                 with stage_resource_monitor("stage1_breasts", audit_bucket=resource_telemetry):
-                    ts_label_map, b_info = segment_breasts_subtask(
-                        input_nifti_path=nii_in_b,
-                        output_path=run_dir / "mask_totalseg_breasts",
-                        target_shape=canonical_shape,
-                        existing_canonical_atlas=ts_label_map,
-                        weights_dir=cfg.weights.totalsegmentator_weights_dir,
-                    )
-                    reclaim_stage_memory()
+                    try:
+                        ts_breasts_map, b_info = segment_breasts_subtask(
+                            input_nifti_path=nii_in_b,
+                            output_path=run_dir / "mask_totalseg_breasts",
+                            target_shape=canonical_shape,
+                            existing_canonical_atlas=None,
+                            weights_dir=cfg.weights.totalsegmentator_weights_dir,
+                        )
+                    finally:
+                        reclaim_stage_memory()
                 if b_info.get("unable_to_assess"):
                     unable_to_assess_all.append(b_info["unable_to_assess"])
                 if b_info.get("status") == "COMPLETED":
@@ -842,28 +1061,35 @@ def _run_end_to_end_pipeline_impl(
             mem_trace.append(release_memory("after_totalsegmentator_breasts"))
 
         model2_runner = NNUNetOrMonaiSegmenter(config=cfg)
-        organ_label_map_xyz = ts_label_map
+        organ_label_map_xyz = None
         monai_map: Optional[Any] = None
         organ_id_map: Dict[int, str] = {}
-        try:
-            m2_mask_xyz, model2_result = model2_runner.segment_volume(
-                study=study, prompt=eff_prompt, output_mask_path=run_dir / "mask_monai.nii.gz"
-            )
-            monai_map, organ_id_map = model2_runner.get_last_organ_label_map()
-            organ_label_map_xyz = ts_label_map
-            if organ_label_map_xyz is None:
-                organ_label_map_xyz = monai_map
-            model2_mask_xyz = m2_mask_xyz
-            models_provenance.append({
-                "name": "MONAI wholeBody_ct_segmentation",
-                "version": "v0.2.7",
-                "weight_sha256": compute_model_checksum(cfg.weights.weights_root / "monai_bundles" / "wholeBody_ct_segmentation"),
-            })
-        finally:
-            model2_runner.unload_model()
-            del model2_runner
-            release_cuda_memory()
-            vram_trace.append(_gpu_vram_snapshot("01_anatomy_seg_unloaded"))
+        with stage_resource_monitor("stage1_monai_wholebody", audit_bucket=resource_telemetry):
+            try:
+                m2_mask_xyz, model2_result = model2_runner.segment_volume(
+                    study=study, prompt=eff_prompt, output_mask_path=run_dir / "mask_monai.nii.gz"
+                )
+                monai_map, organ_id_map = model2_runner.get_last_organ_label_map()
+                model2_mask_xyz = m2_mask_xyz
+                models_provenance.append({
+                    "name": "MONAI wholeBody_ct_segmentation",
+                    "version": "v0.2.7",
+                    "weight_sha256": compute_model_checksum(cfg.weights.weights_root / "monai_bundles" / "wholeBody_ct_segmentation"),
+                })
+            finally:
+                model2_runner.unload_model()
+                del model2_runner
+                reclaim_stage_memory()
+                release_cuda_memory()
+                vram_trace.append(_gpu_vram_snapshot("01_anatomy_seg_unloaded"))
+
+        # Safely merge TotalSegmentator total -> MONAI fallback -> breasts IDs 19/20 strictly on background
+        organ_label_map_xyz = merge_canonical_organ_atlases(
+            primary_atlas=ts_total_map,
+            fallback_atlas=monai_map,
+            breast_atlas=ts_breasts_map,
+            target_shape=canonical_shape,
+        )
 
         # Sequential lossless secondary-series registration BEFORE Stage 1 so calcifications use non-contrast HU
         if multiphase_summary and len(multiphase_summary.get("kept_series", [])) >= 2:
@@ -886,7 +1112,7 @@ def _run_end_to_end_pipeline_impl(
         )
         if stage1_out.get("_fused_atlas") is not None:
             organ_label_map_xyz = stage1_out["_fused_atlas"]
-        del ts_label_map, monai_map
+        del ts_total_map, ts_breasts_map, monai_map
         mem_trace.append(release_memory("after_stage1_anatomy"))
 
         organ_panel = stage1_out.get("organ_panel") or {}
@@ -895,11 +1121,11 @@ def _run_end_to_end_pipeline_impl(
         # Wave 1.1: Remove stale header-only CONTRAST_PHASE_INCOMPATIBLE once HU phase confirms contrast
         unable_to_assess_all = reconcile_contrast_phase_unable_flags(unable_to_assess_all, resolved_phase)
 
-        # v4.0 Sprint 2: Sequential Unified Native-Resolution Detector Queue -> v4_candidates.json
+        # v4.0 Sprint 2 / v4.1 Sprint 4.5: Sequential Unified Detector Queue -> v4_candidates.json
         det_names = (
             {d.strip().lower() for d in str(detectors).split(",") if d.strip()}
             if detectors
-            else {"hu", "lung_nodule", "lymph_node"}
+            else {"hu", "lung_nodule", "lymph_node", "coarse_ml_decoder"}
         )
         detector_objs: List[Any] = []
         if "lung_nodule" in det_names:
@@ -907,8 +1133,21 @@ def _run_end_to_end_pipeline_impl(
             detector_objs.append(MonaiLungNodule3DDetector(bundle_dir=lung_bundle_dir))
         if "lymph_node" in det_names:
             detector_objs.append(LymphNode3DDetectorPlugin())
+        if "coarse_ml_decoder" in det_names:
+            ml_dec_ckpt = cfg.weights.weights_root / "coarse_ml_decoder" / "ml_decoder_head.pt"
+            detector_objs.append(
+                CoarseGlobalMultiLabelDetector(
+                    checkpoint_path=ml_dec_ckpt,
+                    calibration_adapter=cal_adapter,
+                    operating_point=cal_adapter.operating_point,
+                    audit_bucket=resource_telemetry,
+                )
+            )
         if "hu" in det_names:
             detector_objs.append(DeterministicHUCandidateDetector())
+        pooled_coarse_feats: Optional[List[float]] = None
+        if "coarse_ml_decoder" in det_names and study.volume_hu is not None:
+            pooled_coarse_feats = extract_pooled_coarse_features(study.volume_hu, organ_label_map_xyz)
         with stage_resource_monitor("stage2_v4_detectors", audit_bucket=resource_telemetry):
             v4_candidates_payload = run_unified_detector_queue(
                 detectors=detector_objs,
@@ -921,6 +1160,7 @@ def _run_end_to_end_pipeline_impl(
                     "series_uid": str(gate_meta.get("SeriesInstanceUID") or stem or "primary"),
                     "organ_panel": organ_panel,
                     "volume_hu_coarse": study.volume_hu,
+                    "pooled_coarse_features": pooled_coarse_feats,
                     "coarse_spacing_mm": study.spacing_mm,
                 },
                 memory_release_cb=lambda tag: mem_trace.append(release_memory(tag)),
@@ -966,14 +1206,16 @@ def _run_end_to_end_pipeline_impl(
         use_merlin = route_cfg.get("merlin", True) if enable_merlin is None else bool(enable_merlin)
         if use_merlin:
             merlin_m = Merlin3DModel()
-            try:
-                merlin_input = canonical_ref_nifti if canonical_ref_nifti is not None and canonical_ref_nifti.is_file() else study.volume_hu
-                m_pred = merlin_m.predict_volume(merlin_input, clinical_indication=eff_indication)
-                merlin_dict = m_pred.to_dict()
-                models_provenance.append({"name": m_pred.model_name, "version": m_pred.model_id, "weight_sha256": "merlin_hf_cached"})
-            finally:
-                merlin_m.unload()
-                release_cuda_memory()
+            with stage_resource_monitor("stage2_merlin_3d", audit_bucket=resource_telemetry):
+                try:
+                    merlin_input = canonical_ref_nifti if canonical_ref_nifti is not None and canonical_ref_nifti.is_file() else study.volume_hu
+                    m_pred = merlin_m.predict_volume(merlin_input, clinical_indication=eff_indication)
+                    merlin_dict = m_pred.to_dict()
+                    models_provenance.append({"name": m_pred.model_name, "version": m_pred.model_id, "weight_sha256": "merlin_hf_cached"})
+                finally:
+                    merlin_m.unload()
+                    reclaim_stage_memory()
+                    release_cuda_memory()
 
         stage2_payload = run_stage2_detection(
             volume_hu=study.volume_hu,
@@ -1136,6 +1378,7 @@ def _run_end_to_end_pipeline_impl(
         "priority_z_indices": sorted(priority_z_set),
         "liver_z_bounds": liver_z_bounds,
         "thorax_axilla_z_bounds": thorax_axilla_z_bounds,
+        "clinical_context_summary": clinical_context_payload.get("vlm_prompt_context") or "",
     }
     mg2_slice_pairs: Optional[List[Tuple[Any, str]]] = None
     v4_regional_packages: Optional[Dict[str, Dict[str, Any]]] = None
@@ -1242,7 +1485,6 @@ def _run_end_to_end_pipeline_impl(
         "mean_token_logprob": -0.15 if mg2_pred.status == "COMPLETED" else 0.0,
         "raw_output": mg2_pred.narrative_report,
     }
-    cal_adapter = CalibrationAdapter.from_json_path(calibration_artifact)
     consensus_report = reconcile_three_model_consensus(
         prompt=eff_prompt,
         primary_measurement=bp_measurement.to_dict(),
@@ -1271,9 +1513,52 @@ def _run_end_to_end_pipeline_impl(
         verifications_by_id=ver_by_id,
     )
     canonical_unified_findings = dedup_bundle["canonical_findings"]
+    finding_gallery_items = reconcile_gallery_finding_ids(
+        finding_gallery_items,
+        canonical_unified_findings,
+        id_alias_map=dedup_bundle.get("id_alias_map"),
+    )
+
+    # v4.1 Sprint 5: Persist clinical context & run longitudinal comparison when prior provided
+    v4_ctx_path = run_dir / "v4_clinical_context.json"
+    if fhir_json or lab_pdf or prior_report:
+        v4_ctx_path.write_text(json.dumps(clinical_context_payload, indent=2), encoding="utf-8")
+
+    from pipeline.schemas import FindingAttributeRecord as _FAR
+
+    cur_study_date = str(gate_meta.get("StudyDate") or "").strip() or None
+    prior_recs_typed = [
+        _FAR.from_dict(r)
+        for r in (clinical_context_payload.get("prior_report_findings") or [])
+        if isinstance(r, dict)
+    ]
+    cur_recs_typed = [
+        finding_dict_to_attribute_record(f, source="current_3d", study_date=cur_study_date)
+        for f in canonical_unified_findings
+        if isinstance(f, dict)
+    ]
+    v4_long_path = run_dir / "v4_longitudinal.json"
+    if prior_dicom:
+        longitudinal_payload = compare_longitudinal_dicom(
+            current_records=cur_recs_typed,
+            prior_records=prior_recs_typed,
+            allow_affine_fallback=allow_affine_fallback,
+            audit_bucket=resource_telemetry,
+        )
+        v4_long_path.write_text(json.dumps(longitudinal_payload, indent=2), encoding="utf-8")
+    elif prior_recs_typed:
+        longitudinal_payload = compare_longitudinal_report_only(
+            current_records=cur_recs_typed,
+            prior_records=prior_recs_typed,
+        )
+        v4_long_path.write_text(json.dumps(longitudinal_payload, indent=2), encoding="utf-8")
+
+    extra_ctx_uta = list(clinical_context_payload.get("unable_to_assess") or []) + list(
+        (longitudinal_payload or {}).get("unable_to_assess") or []
+    )
     # Reconcile stale non-contrast flags against final resolved contrast phase before report assembly
     reconciled_final_uta = reconcile_contrast_phase_unable_flags(
-        v4_candidates_payload.get("unable_to_assess") or unable_to_assess_all,
+        list(v4_candidates_payload.get("unable_to_assess") or unable_to_assess_all) + extra_ctx_uta,
         study_meta_dict.get("detected_contrast_phase"),
     )
     v4_candidates_payload["unable_to_assess"] = reconciled_final_uta
@@ -1289,6 +1574,7 @@ def _run_end_to_end_pipeline_impl(
         organ_panel=organ_panel,
         primary_measurement=bp_measurement.to_dict(),
         calibration_adapter=cal_adapter,
+        longitudinal_comparison=longitudinal_payload or None,
     )
     rsna_systems = build_rsna_findings_by_system(
         organ_panel=organ_panel,
@@ -1317,8 +1603,42 @@ def _run_end_to_end_pipeline_impl(
         "calcification_findings": organ_panel.get("calcification_findings", []),
         "cyst_findings": organ_panel.get("cyst_findings", []),
         "hepatic_mass_findings": organ_panel.get("hepatic_mass_findings", []),
+        "longitudinal_deltas": (longitudinal_payload or {}).get("deltas", []),
         "sandbox_calcs": sandbox_calcs,
     }
+
+    # v4.1 Sprint 6: Optional MedASR dictation strictly AFTER MedGemma 2 unload & reclaim_stage_memory()
+    v4_dictation_path = run_dir / "v4_dictation.json"
+    dictation_payload: Dict[str, Any] = {}
+    if dictation_audio:
+        from pipeline.asr import MedASRDictationAdapter
+
+        medasr = MedASRDictationAdapter(local_dir=getattr(cfg.weights, "medasr_local_dir", None))
+        dict_res = medasr.transcribe(
+            audio_path=dictation_audio,
+            structured_metrics=structured_metrics,
+            audit_bucket=resource_telemetry,
+            region="head" if mod_name == "head_ich" else "abdomen",
+        )
+        dictation_payload = dict_res.to_dict()
+        v4_dictation_path.write_text(json.dumps(dictation_payload, indent=2), encoding="utf-8")
+        if dict_res.unable_to_assess:
+            v4_candidates_payload["unable_to_assess"] = list(
+                v4_candidates_payload.get("unable_to_assess") or []
+            ) + list(dict_res.unable_to_assess)
+
+    # v4.1 Sprint 6: Optional auditable read-only orchestrator trace (external Numeric Guard follows)
+    v4_orchestrator_trace_path = run_dir / "v4_orchestrator_trace.json"
+    if orchestrator_inst is not None:
+        orchestrator_inst.register_tool(
+            "query_clinical_context",
+            lambda: dict(clinical_context_payload),
+        )
+        orchestrator_trace_payload = orchestrator_inst.execute_plan(
+            plan=[{"tool_name": "query_clinical_context", "args": {}}],
+            trace_output_path=v4_orchestrator_trace_path,
+        )
+
     raw_report = validate_structured_report_dict({
         "technique": f"3D CT ({mod_name}, phase={study_meta_dict.get('detected_contrast_phase')}, spacing={study.spacing_mm}).",
         "clinical_indication": eff_indication,
@@ -1327,12 +1647,25 @@ def _run_end_to_end_pipeline_impl(
             {eff_prompt: f"{bp_measurement.volume_cc:.1f} cc, max diameter {bp_measurement.max_diameter_mm:.1f} mm."}
         ),
         "findings_by_system": rsna_systems,
-        "pathology_findings": consensus_dict.get("pathology_finding_consensus") or confirmed_pathology_findings,
+        "pathology_findings": (
+            canonical_unified_findings
+            or consensus_dict.get("pathology_finding_consensus")
+            or confirmed_pathology_findings
+        ),
         "differential_diagnoses": synthesize_differential_diagnoses(confirmed_pathology_findings, organ_panel=organ_panel),
         "impression": verified_impression,
         "discordance_alerts": [d.finding for d in consensus_report.discordant_or_contradicted_findings],
         "uncertainty_and_limitations": "AI decision-support draft; verify all measurements on source multiplanar CT slices.",
         "unable_to_assess": list(v4_candidates_payload.get("unable_to_assess") or []),
+        "calibration_metadata": {
+            "artifact_id": cal_adapter.artifact_id,
+            "status": cal_adapter.status,
+            "operating_point": cal_adapter.operating_point,
+            "calibration_sample_n": cal_adapter.calibration_sample_n,
+        },
+        "clinical_context": clinical_context_payload,
+        "longitudinal_comparison": longitudinal_payload,
+        "dictation_addendum": dictation_payload,
     }).to_dict()
 
     # Step A: Deterministic Evidence Gate (Quarantine by default; Drop with --strict-evidence-gate)
@@ -1356,11 +1689,16 @@ def _run_end_to_end_pipeline_impl(
     ng_badge_status = "PASSED" if bool(numeric_guard_res.get("numeric_guard_passed", True)) else "FLAGGED"
     audit_payload = {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-        "pipeline_version": "4.1.0-wave1.1",
+        "pipeline_version": "4.1.0",
         "module": mod_name,
         "profile": profile_spec.name,
+        "orchestrator_trace_path": (
+            str(v4_orchestrator_trace_path) if orchestrator_trace_payload is not None else None
+        ),
+        "dictation_status": dictation_payload.get("status") if dictation_payload else None,
         "runtime_efficiency": runtime_eff,
         "resource_telemetry": resource_telemetry,
+        "operating_point": cal_adapter.operating_point,
         "triage_priority": triage_priority,
         "ood_gate_status": ood_full.status,
         "calibration_artifact_id": cal_adapter.artifact_id,
@@ -1394,7 +1732,7 @@ def _run_end_to_end_pipeline_impl(
         key_slices_png=key_slices.key_slices_png,
         merlin_screening=merlin_dict,
         organ_panel=organ_panel,
-        pathology_findings=confirmed_pathology_findings,
+        pathology_findings=guarded_report.get("pathology_findings"),
         stage4_classifications=stage4_payload,
         multiphase_summary=multiphase_summary,
         multiphase_lesion_png=multiphase_lesion_png,
@@ -1453,6 +1791,14 @@ def _run_end_to_end_pipeline_impl(
     }
     if v4_verifications_path.is_file():
         out_artifacts["v4_verifications_json"] = v4_verifications_path
+    if v4_ctx_path.is_file():
+        out_artifacts["v4_clinical_context_json"] = v4_ctx_path
+    if v4_long_path.is_file():
+        out_artifacts["v4_longitudinal_json"] = v4_long_path
+    if v4_orchestrator_trace_path.is_file():
+        out_artifacts["v4_orchestrator_trace_json"] = v4_orchestrator_trace_path
+    if v4_dictation_path.is_file():
+        out_artifacts["v4_dictation_json"] = v4_dictation_path
     return out_artifacts
 
 
@@ -1490,12 +1836,21 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--disable-dual-res", action="store_true", help="Disable native-resolution disk memmap caching.")
     parser.add_argument("--enable-breasts", dest="enable_breasts", action="store_true", default=None, help="Force-enable TotalSegmentator `breasts` subtask.")
     parser.add_argument("--disable-breasts", dest="enable_breasts", action="store_false", help="Force-disable TotalSegmentator `breasts` subtask.")
-    parser.add_argument("--detectors", default=None, help="Comma-separated v4.0 detector queue (default: hu,lung_nodule,lymph_node).")
+    parser.add_argument("--detectors", default=None, help="Comma-separated v4.0 detector queue (default: hu,lung_nodule,lymph_node,coarse_ml_decoder).")
     parser.add_argument("--region-passes", default=None, help="Comma-separated v4.0 VLM verification regions (default: thorax_breast_axilla,abdomen,pelvis_bones for cap; abdomen for abdomen).")
     parser.add_argument("--max-candidates-per-region", type=int, default=None, help="Optional override for per-region VLM candidate verification cap.")
     parser.add_argument("--disable-vlm-verifier", action="store_true", help="Disable Sprint 3 candidate-guided regional VLM verifier.")
     parser.add_argument("--strict-evidence-gate", action="store_true", help="Drop ungrounded/artifact-linked VLM sentences instead of quarantining to unverified_vlm_notes.")
     parser.add_argument("--calibration-artifact", default=None, help="Optional path to fitted calibration JSON artifact (default: config/calibration/v4_default.json).")
+    parser.add_argument("--operating-point", default="balanced_youden", choices=list(VALID_OPERATING_POINTS), help="Active B2B calibration operating point.")
+    parser.add_argument("--fhir-json", default=None, help="Optional FHIR R4 JSON clinical context bundle.")
+    parser.add_argument("--lab-pdf", default=None, help="Optional lab report PDF/text file.")
+    parser.add_argument("--prior-report", default=None, help="Optional prior radiology report text/PDF.")
+    parser.add_argument("--prior-dicom", default=None, help="Optional prior 3D CT DICOM/NIfTI path for longitudinal comparison.")
+    parser.add_argument("--allow-affine-fallback", action="store_true", help="Allow SimpleITK affine fallback when uniGradICON is unavailable.")
+    parser.add_argument("--orchestrator", action="store_true", help="Enable staged read-only tool-calling clinical orchestrator.")
+    parser.add_argument("--orchestrator-model", default=ORCHESTRATOR_MODEL_E4B, choices=list(ORCHESTRATOR_MODEL_CHOICES), help="Orchestrator model alias (opt-in larger MoE blocked on colab_t4).")
+    parser.add_argument("--dictation-audio", default=None, help="Optional radiologist voice dictation audio clip (MedASR lazy addendum).")
     return parser
 
 
@@ -1541,6 +1896,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             disable_vlm_verifier=args.disable_vlm_verifier,
             strict_evidence_gate=args.strict_evidence_gate,
             calibration_artifact=args.calibration_artifact,
+            operating_point=args.operating_point,
+            fhir_json=args.fhir_json,
+            lab_pdf=args.lab_pdf,
+            prior_report=args.prior_report,
+            prior_dicom=args.prior_dicom,
+            allow_affine_fallback=args.allow_affine_fallback,
+            enable_orchestrator=args.orchestrator,
+            orchestrator_model=args.orchestrator_model,
+            dictation_audio=args.dictation_audio,
         )
     except Exception as exc:
         print(f"[ERROR] End-to-end pipeline failed: {type(exc).__name__}: {exc}", file=sys.stderr)

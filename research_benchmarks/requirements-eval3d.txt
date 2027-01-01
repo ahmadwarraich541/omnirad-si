@@ -1,0 +1,17 @@
+# =============================================================================
+# Quarantined Academic/Research Benchmark Dependencies (NOT for Production)
+# Move from root requirements-eval3d.txt -> research_benchmarks/
+# =============================================================================
+
+# Chest 3D CT VLM: ibrahimethemhamamci/CT-CLIP (CT-CHAT)
+transformer_maskgit
+beartype
+sentencepiece
+
+# General 3D CT VLMs:
+#   - MagicXin/Med3DVLM-Qwen-2.5-7B (+ DCFormer_SigLIP)
+#   - GoodBaiBai88/M3D-LaMed-Llama-2-7B
+peft>=0.12.0
+safetensors>=0.4.3
+protobuf
+qwen-vl-utils

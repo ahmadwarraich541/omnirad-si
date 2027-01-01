@@ -276,7 +276,7 @@ def _collect_numeric_leaves(obj: Any, out: Set[float]) -> None:
 
 
 _UNIT_NUMBER_REGEX = re.compile(
-    r"(?<![A-Za-z0-9_])(-?\d+(?:\.\d+)?)\s*(?:cc|mL|ml|cm\^?3|cm³|mm\^?3|mm³|mm|cm|HU|%|foci|lesions?)\b"
+    r"(?<![A-Za-z0-9_])([+-]?\d+(?:\.\d+)?)\s*(?:(?:cc|mL|ml|cm\^?3|cm³|mm\^?3|mm³|mm|cm|HU|foci|lesions?)\b|%)"
     r"|slice\s*Z?\s*=?\s*(-?\d+(?:\.\d+)?)\b",
     flags=re.IGNORECASE,
 )

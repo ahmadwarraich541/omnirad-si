@@ -14,6 +14,10 @@ from pipeline.detectors.base import (
     classify_anatomical_region,
     make_finding_id,
 )
+from pipeline.detectors.coarse_global_ml_decoder import (
+    COARSE_ML_DECODER_CLASSES,
+    CoarseGlobalMultiLabelDetector,
+)
 from pipeline.detectors.hu_candidate_adapter import DeterministicHUCandidateDetector
 from pipeline.detectors.lymph_node_plugin import LymphNode3DDetectorPlugin
 from pipeline.detectors.monai_lung_nodule import MonaiLungNodule3DDetector
@@ -95,6 +99,8 @@ def run_unified_detector_queue(
 
 __all__ = [
     "Base3DDetector",
+    "COARSE_ML_DECODER_CLASSES",
+    "CoarseGlobalMultiLabelDetector",
     "DetectorRunOutput",
     "DeterministicHUCandidateDetector",
     "LymphNode3DDetectorPlugin",

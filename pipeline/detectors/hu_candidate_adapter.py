@@ -489,10 +489,13 @@ def deduplicate_canonical_findings(
         if not cd:
             continue
         fid = str(cd.get("finding_id") or "")
+        src_det = str(cd.get("source_detector") or "v4_detector")
+        is_recall_trigger = (src_det == "coarse_global_ml_decoder") or bool((cd.get("metadata") or {}).get("recall_trigger_only"))
         ver = ver_map.get(fid) if isinstance(ver_map.get(fid), dict) else {}
         raw_records.append(
             {
-                "_priority": 0,  # Prefer v4_candidate finding_id as canonical ID
+                # Dedicated native detectors (0) > Stage 4 (1) > HU pathology (2) > coarse recall triggers (3)
+                "_priority": 3 if is_recall_trigger else 0,
                 "finding_id": fid,
                 "finding_name": str(cd.get("finding_type") or "finding").replace("_", " "),
                 "anatomical_location": str(cd.get("anatomical_location") or ""),
@@ -502,7 +505,7 @@ def deduplicate_canonical_findings(
                 "volume_cc": cd.get("volume_cc"),
                 "max_3d_diameter_mm": cd.get("max_3d_diameter_mm"),
                 "mean_hu": cd.get("mean_hu"),
-                "supporting_models": [str(cd.get("source_detector") or "v4_detector")],
+                "supporting_models": [src_det],
                 "verifier_status": str(ver.get("verifier_status") or cd.get("verifier_status") or "INDETERMINATE").upper(),
                 "calibrated_confidence": cd.get("calibrated_confidence"),
                 "source_raw": cd,

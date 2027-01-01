@@ -52,6 +52,65 @@ def _anchor_slug(fid: Any) -> str:
     return re.sub(r"[^a-zA-Z0-9_-]+", "-", str(fid or "")).strip("-") or "finding"
 
 
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    """Safely cast nullable values to float without raising TypeError/ValueError."""
+    if val is None or val == "":
+        return default
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def reconcile_gallery_finding_ids(
+    finding_gallery: Optional[List[Dict[str, Any]]],
+    canonical_findings: Optional[Sequence[Dict[str, Any]]],
+    id_alias_map: Optional[Dict[str, str]] = None,
+    z_tolerance: int = 6,
+) -> List[Dict[str, Any]]:
+    """
+    Remap pre-dedup gallery item `finding_id` values (`pf_01`, `det_cyst_01`, etc.) to their
+    canonical deduplicated `finding_id` so HTML `#finding-card-<slug>` anchors match inline
+    Evidence Gate badges 1-to-1.
+    """
+    if not finding_gallery:
+        return []
+    alias = id_alias_map if isinstance(id_alias_map, dict) else {}
+    canon_list = [c for c in (canonical_findings or ()) if isinstance(c, dict)]
+    out: List[Dict[str, Any]] = []
+    for raw_item in finding_gallery:
+        if not isinstance(raw_item, dict):
+            continue
+        item = dict(raw_item)
+        cur_id = str(item.get("finding_id") or "").strip()
+        if cur_id and cur_id in alias:
+            item["finding_id"] = str(alias[cur_id])
+            out.append(item)
+            continue
+        # Fallback match by (organ hint, peak_z ± z_tolerance)
+        g_txt = f"{item.get('finding_name', '')} {item.get('subregion', '')}".lower()
+        g_z = item.get("peak_z")
+        g_tokens = {w for w in re.findall(r"[a-z]{4,}", g_txt) if w not in {"right", "left", "lobe", "pole", "focal", "simple", "mass", "lesion"}}
+        best_fid: Optional[str] = None
+        for cf in canon_list:
+            cf_fid = str(cf.get("finding_id") or "").strip()
+            if not cf_fid:
+                continue
+            cf_z = cf.get("slice_index")
+            z_ok = (g_z is None) or (cf_z is None) or (abs(int(g_z) - int(cf_z)) <= int(z_tolerance))
+            if not z_ok:
+                continue
+            cf_txt = f"{cf.get('finding_name', '')} {cf.get('anatomical_location', '')}".lower()
+            cf_tokens = {w for w in re.findall(r"[a-z]{4,}", cf_txt) if w not in {"right", "left", "lobe", "pole", "focal", "simple", "mass", "lesion"}}
+            if g_tokens & cf_tokens:
+                best_fid = cf_fid
+                break
+        if best_fid is not None:
+            item["finding_id"] = best_fid
+        out.append(item)
+    return out
+
+
 def _render_evidence_badge_html(
     ev: Dict[str, Any],
     cal_by_id: Dict[str, Dict[str, Any]],
@@ -72,6 +131,12 @@ def _render_evidence_badge_html(
         parts.append(f"{val_s} {unit}".strip())
     if ev.get("mean_hu") is not None:
         parts.append(f"{float(ev['mean_hu']):.1f} HU")
+    src_det_l = str(ev.get("source_detector") or "").lower()
+    is_det_source = (
+        fid.startswith("org_")
+        or src_det_l.startswith("det_hu")
+        or src_det_l in {"canonical_organ_atlas", "longitudinal_comparison"}
+    )
     if fid.startswith("org_"):
         parts.append("ATLAS_METRIC")
     else:
@@ -79,7 +144,9 @@ def _render_evidence_badge_html(
         parts.append(ver_s)
     cal_d = cal_by_id.get(fid)
     if isinstance(cal_d, dict):
-        parts.append(str(cal_d.get("status") or "UNCALIBRATED"))
+        parts.append(str(cal_d.get("status") or ("DETERMINISTIC_RULE" if is_det_source else "UNCALIBRATED")))
+    elif is_det_source and ev.get("calibrated_confidence") is None:
+        parts.append("DETERMINISTIC_RULE")
     else:
         parts.append("UNCALIBRATED" if ev.get("calibrated_confidence") is None else "CALIBRATED")
     return f"<a class='evidence-badge' href='{_esc(href)}'>[{_esc(' · '.join(parts))}]</a>"
@@ -589,7 +656,7 @@ def generate_finding_visual_gallery(
 
     # Include verified deterministic cysts >= min_cyst_diameter_mm (8 mm) not already represented
     cyst_list = (organ_panel or {}).get("cyst_findings", []) if isinstance(organ_panel, dict) else []
-    for cy in cyst_list:
+    for cy_idx, cy in enumerate(cyst_list, start=1):
         if not isinstance(cy, dict):
             continue
         diam_v = cy.get("max_3d_diameter_mm")
@@ -603,6 +670,7 @@ def generate_finding_visual_gallery(
         seen_organ_slice.add((org_hint, pz))
         candidates.append(
             {
+                "finding_id": str(cy.get("finding_id") or f"det_cyst_{cy_idx:02d}"),
                 "finding_name": str(cy.get("finding_name") or "simple cyst").strip(),
                 "category": "simple_cyst",
                 "subregion": subreg,
@@ -696,8 +764,10 @@ def build_draft_report_html(
     finding_gallery: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     """Render a self-contained, offline-printable B2B clinical HTML draft report."""
-    study_meta = measurements_payload.get("study_metadata", {})
-    m1 = measurements_payload.get("measurement", {})
+    report = report if isinstance(report, dict) else {}
+    measurements_payload = measurements_payload if isinstance(measurements_payload, dict) else {}
+    study_meta = measurements_payload.get("study_metadata") or {}
+    m1 = measurements_payload.get("measurement") or {}
     m2_block = measurements_payload.get("model2_nnunet_baseline") or {}
     m2 = m2_block.get("measurement") if isinstance(m2_block.get("measurement"), dict) else None
     pathology = measurements_payload.get("pathology_assessment")
@@ -755,6 +825,10 @@ def build_draft_report_html(
     # Derive global calibration summary badge (never fabricates calibrated status)
     rep_pfs_init = report.get("pathology_findings") or []
     cal_by_id: Dict[str, Dict[str, Any]] = {}
+    if isinstance(ev_gate.get("calibrated_by_id"), dict):
+        for k_cid, v_cid in ev_gate["calibrated_by_id"].items():
+            if isinstance(v_cid, dict):
+                cal_by_id[str(k_cid)] = dict(v_cid)
     has_calibrated = False
     for pitem in list(pathology_findings or []) + list(rep_pfs_init):
         if isinstance(pitem, dict):
@@ -765,7 +839,16 @@ def build_draft_report_html(
                     cal_by_id[pfid] = pcal
                 if str(pcal.get("status") or "").upper() == "CALIBRATED" and int(pcal.get("calibration_sample_n") or 0) > 0:
                     has_calibrated = True
-    cal_badge_txt = "CALIBRATION: CALIBRATED" if has_calibrated else "CALIBRATION: UNCALIBRATED (n=0)"
+    cal_meta = report.get("calibration_metadata") if isinstance(report.get("calibration_metadata"), dict) else {}
+    active_op = str(
+        cal_meta.get("operating_point")
+        or (audit_log or {}).get("operating_point")
+        or "balanced_youden"
+    ).strip()
+    if str(cal_meta.get("status") or "").upper() == "CALIBRATED":
+        has_calibrated = True
+    cal_badge_base = "CALIBRATION: CALIBRATED" if has_calibrated else "CALIBRATION: UNCALIBRATED (n=0)"
+    cal_badge_txt = f"{cal_badge_base} | OP: {active_op}"
     cal_badge_cls = "badge-teal" if has_calibrated else "badge-slate"
 
     # Build lookup of gallery anchor IDs and sentence -> inline evidence badges
@@ -816,8 +899,8 @@ def build_draft_report_html(
             f"<td>{_esc(m1.get('prompt'))}</td>"
             f"<td>{'YES' if m1.get('detected') else 'NO'}</td>"
             f"<td>{_esc(_fmt_confidence_pct(m1.get('mean_probability_pct')))}</td>"
-            f"<td>{m1.get('volume_cc', 0.0):.2f} cc</td>"
-            f"<td>{m1.get('max_diameter_mm', 0.0):.2f} mm</td></tr>"
+            f"<td>{_safe_float(m1.get('volume_cc')):.2f} cc</td>"
+            f"<td>{_safe_float(m1.get('max_diameter_mm')):.2f} mm</td></tr>"
         )
     if m2_block:
         if m2:
@@ -826,8 +909,8 @@ def build_draft_report_html(
                 f"<td>{_esc(m2.get('prompt'))}</td>"
                 f"<td>{'YES' if m2.get('detected') else 'NO'}</td>"
                 f"<td>{_esc(_fmt_confidence_pct(m2.get('mean_probability_pct')))}</td>"
-                f"<td>{m2.get('volume_cc', 0.0):.2f} cc</td>"
-                f"<td>{m2.get('max_diameter_mm', 0.0):.2f} mm</td></tr>"
+                f"<td>{_safe_float(m2.get('volume_cc')):.2f} cc</td>"
+                f"<td>{_safe_float(m2.get('max_diameter_mm')):.2f} mm</td></tr>"
             )
         else:
             model_rows.append(
@@ -926,8 +1009,8 @@ def build_draft_report_html(
 
         org_rows = "".join(
             f"<tr><td><strong>{_esc(k.replace('_', ' ').title())}</strong></td>"
-            f"<td>{float(v.get('volume_cc', 0.0)):.1f} cc</td>"
-            f"<td>{float(v.get('max_3d_diameter_mm', 0.0)):.1f} mm</td>"
+            f"<td>{_safe_float(v.get('volume_cc')):.1f} cc</td>"
+            f"<td>{_safe_float(v.get('max_3d_diameter_mm')):.1f} mm</td>"
             f"<td>{_fmt_hu_cell(v.get('mean_hu'))}</td>"
             f"<td>{_fmt_hu_cell(v.get('median_hu'))}</td>"
             f"<td>{_fmt_hu_cell(v.get('iqr_hu'))}</td></tr>"
@@ -1199,6 +1282,117 @@ def build_draft_report_html(
         </div>
         """
 
+    # Clinical Context section (Sprint 5 — PII-scrubbed FHIR / labs / surgeries)
+    clin_ctx = report.get("clinical_context") if isinstance(report.get("clinical_context"), dict) else {}
+    clin_ctx_html = ""
+    if clin_ctx and any(clin_ctx.get(k) for k in ("oncology_history", "prior_surgeries", "labs", "renal_risk_flag")):
+        cc_parts: List[str] = []
+        if clin_ctx.get("oncology_history"):
+            cc_parts.append(f"<p class='meta-line'><strong>Oncology History:</strong> {_esc('; '.join(str(x) for x in clin_ctx['oncology_history']))}</p>")
+        if clin_ctx.get("prior_surgeries"):
+            sx_s = "; ".join(
+                f"{s.get('procedure')} ({s.get('date') or 'date n/a'})"
+                for s in clin_ctx["prior_surgeries"]
+                if isinstance(s, dict)
+            )
+            if sx_s:
+                cc_parts.append(f"<p class='meta-line'><strong>Prior Surgeries:</strong> {_esc(sx_s)}</p>")
+        if isinstance(clin_ctx.get("labs"), dict) and clin_ctx["labs"]:
+            lab_s = ", ".join(
+                f"{k.upper()}={v.get('value')}{(' ' + str(v.get('unit'))) if v.get('unit') else ''}"
+                for k, v in sorted(clin_ctx["labs"].items())
+                if isinstance(v, dict)
+            )
+            cc_parts.append(f"<p class='meta-line'><strong>Key Labs:</strong> {_esc(lab_s)}</p>")
+        if clin_ctx.get("renal_risk_flag"):
+            cc_parts.append("<p class='meta-line'><span class='badge-amber'>RENAL RISK ALERT</span> Reduced eGFR / elevated creatinine detected — verify contrast safety.</p>")
+        if cc_parts:
+            clin_ctx_html = f"""
+            <div class="section">
+              <h3>Clinical Context</h3>
+              {''.join(cc_parts)}
+            </div>
+            """
+
+    # Longitudinal Comparison section (Sprint 5 — Prior vs. Current RECIST 1.1)
+    long_blk = report.get("longitudinal_comparison") if isinstance(report.get("longitudinal_comparison"), dict) else {}
+    long_html = ""
+    if long_blk and (long_blk.get("deltas") or long_blk.get("status") == "UNABLE_TO_COMPARE"):
+        l_mode = str(long_blk.get("mode") or "")
+        l_reg = str(long_blk.get("registration_method") or "unavailable")
+        l_disc = str(long_blk.get("disclosure") or "")
+        l_warns = long_blk.get("warnings") or []
+        l_deltas = long_blk.get("deltas") or []
+        warn_html = "".join(f"<p class='meta-line'><span class='badge-amber'>WARNING</span> {_esc(w)}</p>" for w in l_warns)
+        delta_rows = []
+        for d in l_deltas:
+            if not isinstance(d, dict):
+                continue
+            d_pri = f"{float(d['prior_diameter_mm']):.1f} mm" if d.get("prior_diameter_mm") is not None else "—"
+            d_cur = f"{float(d['current_diameter_mm']):.1f} mm" if d.get("current_diameter_mm") is not None else "—"
+            dd_parts = []
+            if d.get("diameter_delta_mm") is not None:
+                dd_parts.append(f"{float(d['diameter_delta_mm']):+.1f} mm")
+            if d.get("diameter_delta_pct") is not None:
+                dd_parts.append(f"{float(d['diameter_delta_pct']):+.1f}%")
+            d_chg = " / ".join(dd_parts) or "—"
+            vdt = f"{float(d['volume_doubling_time_days']):.1f} d" if d.get("volume_doubling_time_days") is not None else "—"
+            delta_rows.append(
+                f"<tr><td>{_esc(d.get('organ'))} ({_esc(d.get('laterality'))}) — {_esc(d.get('finding_category'))}</td>"
+                f"<td><strong>{_esc(d.get('status'))}</strong></td>"
+                f"<td>{_esc(d_pri)}</td>"
+                f"<td>{_esc(d_cur)}</td>"
+                f"<td>{_esc(d_chg)}</td>"
+                f"<td>{_esc(vdt)}</td></tr>"
+            )
+        tbl_html = (
+            f"<table><thead><tr><th>Finding</th><th>Status</th><th>Prior Diam</th><th>Current Diam</th><th>RECIST Delta</th><th>VDT</th></tr></thead>"
+            f"<tbody>{''.join(delta_rows)}</tbody></table>"
+            if delta_rows
+            else "<p class='meta-line'>Unable to compare lesions against prior scan; see limitations above.</p>"
+        )
+        long_html = f"""
+        <div class="section">
+          <h3>Longitudinal Comparison (Prior vs. Current)</h3>
+          <p class="meta-line"><strong>Mode:</strong> {_esc(l_mode)} | <strong>Method:</strong> <code>{_esc(l_reg)}</code> | <strong>Deformable:</strong> {_esc(long_blk.get('deformable_registration_used', False))}</p>
+          {f"<p class='meta-line'>{_esc(l_disc)}</p>" if l_disc else ""}
+          {warn_html}
+          {tbl_html}
+        </div>
+        """
+
+    # Radiologist Dictation Addendum section (Sprint 6 — isolated from deterministic 3D metrics)
+    dict_blk = report.get("dictation_addendum") if isinstance(report.get("dictation_addendum"), dict) else {}
+    dict_html = ""
+    if dict_blk and (
+        dict_blk.get("transcript_text")
+        or dict_blk.get("numeric_mismatch_advisories")
+        or dict_blk.get("status") == "UNABLE_TO_ASSESS"
+    ):
+        d_advs = dict_blk.get("numeric_mismatch_advisories") or []
+        d_adv_html = ""
+        if d_advs:
+            adv_li = "".join(
+                f"<li><span class='badge-amber'>NUMERIC MISMATCH</span> {_esc(a.get('advisory', ''))}</li>"
+                for a in d_advs
+                if isinstance(a, dict)
+            )
+            d_adv_html = f"<ul style='margin:6px 0 0 18px; padding:0;'>{adv_li}</ul>"
+        d_text = str(dict_blk.get("transcript_text") or "").strip()
+        d_body = (
+            f"<p class='meta-line' style='white-space:pre-wrap;'>{_esc(d_text)}</p>"
+            if d_text
+            else "<p class='meta-line'><em>Dictation transcription unavailable; see Coverage &amp; Assessment Limitations above.</em></p>"
+        )
+        dict_html = f"""
+        <div class="section" id="radiologist-dictation-addendum">
+          <h3>Radiologist Dictation Addendum</h3>
+          <p class="meta-line"><strong>Model:</strong> <code>{_esc(dict_blk.get('model_id') or 'google/medasr')}</code> | <strong>Status:</strong> {_esc(dict_blk.get('status') or 'COMPLETED')} | <em>Isolated from deterministic 3D measurements (no metrics overwritten).</em></p>
+          {d_body}
+          {d_adv_html}
+        </div>
+        """
+
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1270,7 +1464,9 @@ def build_draft_report_html(
     {gt_html}
   </div>
 
+  {clin_ctx_html}
   {unable_html}
+  {long_html}
 
   <div class="section" id="visual-imaging-reference">
     <h3>Visual Imaging Reference</h3>
@@ -1305,6 +1501,7 @@ def build_draft_report_html(
 
   {quarantine_html}
   {differentials_html}
+  {dict_html}
 
   <div class="section warn-box">
     <h3>Uncertainty &amp; Limitations</h3>
@@ -1357,9 +1554,11 @@ def _export_pdf_reportlab(
     ]))
     story.extend([banner_tbl, Spacer(1, 5 * mm)])
 
-    study_meta = measurements_payload.get("study_metadata", {})
-    m1 = measurements_payload.get("measurement", {})
-    ima = (consensus or {}).get("inter_model_agreement", {})
+    report = report if isinstance(report, dict) else {}
+    measurements_payload = measurements_payload if isinstance(measurements_payload, dict) else {}
+    study_meta = measurements_payload.get("study_metadata") or {}
+    m1 = measurements_payload.get("measurement") or {}
+    ima = (consensus or {}).get("inter_model_agreement") or {}
     ng_pdf = (audit_log or {}).get("numeric_guard")
     ng_pdf_stat = (audit_log or {}).get("numeric_guard_status")
     if isinstance(ng_pdf, dict) or ng_pdf_stat is not None:
@@ -1423,8 +1622,8 @@ def _export_pdf_reportlab(
                 str(m1.get("prompt", "")),
                 str(m1.get("detected", False)),
                 _fmt_confidence_pct(m1.get("mean_probability_pct")),
-                f"{m1.get('volume_cc', 0.0):.2f}",
-                f"{m1.get('max_diameter_mm', 0.0):.2f}",
+                f"{_safe_float(m1.get('volume_cc')):.2f}",
+                f"{_safe_float(m1.get('max_diameter_mm')):.2f}",
             ],
         ]
         m2_block = measurements_payload.get("model2_nnunet_baseline") or {}
@@ -1435,8 +1634,8 @@ def _export_pdf_reportlab(
                 str(m2.get("prompt", "")),
                 str(m2.get("detected", False)),
                 _fmt_confidence_pct(m2.get("mean_probability_pct")),
-                f"{m2.get('volume_cc', 0.0):.2f}",
-                f"{m2.get('max_diameter_mm', 0.0):.2f}",
+                f"{_safe_float(m2.get('volume_cc')):.2f}",
+                f"{_safe_float(m2.get('max_diameter_mm')):.2f}",
             ])
         tbl = Table(tbl_data, colWidths=[45 * mm, 24 * mm, 18 * mm, 24 * mm, 30 * mm, 35 * mm])
         tbl.setStyle(TableStyle([
@@ -1476,8 +1675,8 @@ def _export_pdf_reportlab(
             if isinstance(oinfo, dict):
                 otbl_data.append([
                     oname.replace("_", " ").title(),
-                    f"{oinfo.get('volume_cc', 0.0):.1f}",
-                    f"{oinfo.get('max_3d_diameter_mm', 0.0):.1f}",
+                    f"{_safe_float(oinfo.get('volume_cc')):.1f}",
+                    f"{_safe_float(oinfo.get('max_3d_diameter_mm')):.1f}",
                     f"{oinfo.get('mean_hu')}",
                     f"{oinfo.get('median_hu')}",
                 ])
@@ -1554,6 +1753,42 @@ def _export_pdf_reportlab(
                 )
             )
             story.append(Spacer(1, 4 * mm))
+
+    # Sprint 5/6 PDF sections: Clinical Context, Longitudinal Comparison, Radiologist Dictation Addendum
+    pdf_ctx = report.get("clinical_context") if isinstance(report.get("clinical_context"), dict) else {}
+    if pdf_ctx and any(pdf_ctx.get(k) for k in ("oncology_history", "prior_surgeries", "labs", "renal_risk_flag")):
+        cc_bits: List[str] = []
+        if pdf_ctx.get("oncology_history"):
+            cc_bits.append(f"Oncology: {html.escape('; '.join(str(x) for x in pdf_ctx['oncology_history']))}")
+        if pdf_ctx.get("renal_risk_flag"):
+            cc_bits.append("RENAL RISK ALERT: reduced eGFR / elevated creatinine")
+        if cc_bits:
+            story.append(Paragraph("<b>Clinical Context:</b> " + " | ".join(cc_bits), styles["Normal"]))
+            story.append(Spacer(1, 2.5 * mm))
+
+    pdf_long = report.get("longitudinal_comparison") if isinstance(report.get("longitudinal_comparison"), dict) else {}
+    if pdf_long and (pdf_long.get("deltas") or pdf_long.get("status") == "UNABLE_TO_COMPARE"):
+        l_lines = [
+            f"Mode: {html.escape(str(pdf_long.get('mode') or ''))} | Method: {html.escape(str(pdf_long.get('registration_method') or ''))}"
+        ]
+        for ld in (pdf_long.get("deltas") or [])[:10]:
+            if isinstance(ld, dict):
+                l_lines.append(
+                    f"• {html.escape(str(ld.get('organ')))} ({html.escape(str(ld.get('laterality')))}): "
+                    f"<b>{html.escape(str(ld.get('status')))}</b> "
+                    f"(delta {html.escape(str(ld.get('diameter_delta_mm')))} mm / {html.escape(str(ld.get('diameter_delta_pct')))}%)"
+                )
+        story.append(Paragraph("<b>Longitudinal Comparison (Prior vs. Current):</b><br/>" + "<br/>".join(l_lines), styles["Normal"]))
+        story.append(Spacer(1, 3 * mm))
+
+    pdf_dict = report.get("dictation_addendum") if isinstance(report.get("dictation_addendum"), dict) else {}
+    if pdf_dict and (pdf_dict.get("transcript_text") or pdf_dict.get("numeric_mismatch_advisories")):
+        d_lines = [html.escape(str(pdf_dict.get("transcript_text") or ""))]
+        for adv in pdf_dict.get("numeric_mismatch_advisories") or []:
+            if isinstance(adv, dict):
+                d_lines.append(f"• <b>NUMERIC MISMATCH:</b> {html.escape(str(adv.get('advisory') or ''))}")
+        story.append(Paragraph("<b>Radiologist Dictation Addendum:</b><br/>" + "<br/>".join(d_lines), styles["Normal"]))
+        story.append(Spacer(1, 3 * mm))
 
     story.append(Spacer(1, 3 * mm))
     story.append(Paragraph("<b>Consultant Radiologist Sign-Off:</b> ______________________  License/PMDC No: ______________  Date: __________", styles["Normal"]))

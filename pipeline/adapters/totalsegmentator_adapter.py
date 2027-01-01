@@ -13,8 +13,10 @@ import gc
 import importlib.util
 import inspect
 import os
+import shutil
+import subprocess
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from config.paths import load_config
 from pipeline.hu_biomarkers import DEFAULT_ORGAN_ID_TO_NAME
@@ -373,67 +375,130 @@ def segment_breasts_subtask(
     out_p = Path(output_path).expanduser().resolve()
     out_p.parent.mkdir(parents=True, exist_ok=True)
     raw_out = None
+    cli_stderr = ""
+    found_files: List[str] = []
     try:
         import nibabel as nib
         import numpy as np
         import torch
 
-        device = "gpu" if torch.cuda.is_available() else "cpu"
+        device = "cpu" if not torch.cuda.is_available() else "gpu"
         from totalsegmentator.python_api import totalsegmentator
 
-        raw_out = totalsegmentator(
-            input=str(input_nifti_path),
-            output=str(out_p),
-            task="breasts",
-            fast=False,
-            device=device,
-            quiet=True,
-            nr_thr_resamp=1,
-            nr_thr_saving=1,
-        )
-        breast_canon = None
-        found_files: List[str] = []
-        if out_p.is_dir():
-            found_files = sorted(p.name for p in out_p.iterdir())
-            for fname, cid in (
-                ("breast_left.nii.gz", 19),
-                ("breast_right.nii.gz", 20),
-                ("left_breast.nii.gz", 19),
-                ("right_breast.nii.gz", 20),
-            ):
-                fpath = out_p / fname
-                if fpath.is_file():
-                    m_arr = np.asarray(nib.load(str(fpath)).dataobj) > 0
-                    if breast_canon is None:
-                        breast_canon = np.zeros(m_arr.shape, dtype=np.int32)
-                    breast_canon[m_arr] = cid
+        ts_kwargs: Dict[str, Any] = {
+            "input": str(input_nifti_path),
+            "output": str(out_p),
+            "task": "breasts",
+            "fast": False,
+            "device": device,
+            "quiet": True,
+        }
+        ts_sig = inspect.signature(totalsegmentator)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ts_sig.parameters.values())
+        if has_var_kw or "nr_thr_resamp" in ts_sig.parameters:
+            ts_kwargs["nr_thr_resamp"] = 1
+        if has_var_kw or "nr_thr_saving" in ts_sig.parameters:
+            ts_kwargs["nr_thr_saving"] = 1
 
-            if breast_canon is None:
-                # Fallback: bilateral single-file mask (`breast.nii.gz`, `breasts.nii.gz`, or any emitted NIfTI)
-                nii_candidates: List[Path] = []
-                for preferred in ("breast.nii.gz", "breasts.nii.gz", "breast.nii", "breasts.nii"):
-                    cand_p = out_p / preferred
-                    if cand_p.is_file():
-                        nii_candidates.append(cand_p)
-                if not nii_candidates:
-                    nii_candidates = sorted(
-                        p for p in out_p.iterdir()
-                        if p.is_file() and (p.name.lower().endswith(".nii.gz") or p.name.lower().endswith(".nii"))
-                    )
-                for npath in nii_candidates:
-                    raw_arr = np.asarray(nib.load(str(npath)).dataobj, dtype=np.int32)
-                    if (raw_arr > 0).any():
-                        breast_canon, _ = split_bilateral_breast_mask(raw_arr)
-                        break
-        elif hasattr(raw_out, "dataobj") or out_p.is_file():
-            arr = np.asarray(raw_out.dataobj if hasattr(raw_out, "dataobj") else nib.load(str(out_p)).dataobj, dtype=np.int32)
-            if (arr > 0).any():
-                breast_canon, _ = split_bilateral_breast_mask(arr)
+        try:
+            raw_out = totalsegmentator(**ts_kwargs)
+        except Exception as py_exc:
+            cli_stderr = f"python_api: {type(py_exc).__name__}: {py_exc}"
+            cli_bin = shutil.which("TotalSegmentator")
+            if cli_bin:
+                proc = subprocess.run(
+                    [
+                        cli_bin,
+                        "-i", str(input_nifti_path),
+                        "-o", str(out_p),
+                        "--task", "breasts",
+                        "--device", device,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if proc.stderr:
+                    cli_stderr += f" | cli_stderr: {proc.stderr.strip()[:500]}"
+            else:
+                raise
+
+        def _scan_breast_output(path_obj: Path, api_ret: Any) -> Tuple[Optional[Any], List[str]]:
+            local_files: List[str] = []
+            local_canon = None
+            if path_obj.is_dir():
+                local_files = sorted(p.name for p in path_obj.iterdir())
+                for fname, cid in (
+                    ("breast_left.nii.gz", 19),
+                    ("breast_right.nii.gz", 20),
+                    ("left_breast.nii.gz", 19),
+                    ("right_breast.nii.gz", 20),
+                ):
+                    fpath = path_obj / fname
+                    if fpath.is_file():
+                        m_arr = np.asarray(nib.load(str(fpath)).dataobj) > 0
+                        if local_canon is None:
+                            local_canon = np.zeros(m_arr.shape, dtype=np.int32)
+                        local_canon[m_arr] = cid
+
+                if local_canon is None:
+                    nii_candidates: List[Path] = []
+                    for preferred in ("breast.nii.gz", "breasts.nii.gz", "breast.nii", "breasts.nii"):
+                        cand_p = path_obj / preferred
+                        if cand_p.is_file():
+                            nii_candidates.append(cand_p)
+                    if not nii_candidates:
+                        nii_candidates = sorted(
+                            p for p in path_obj.iterdir()
+                            if p.is_file() and (p.name.lower().endswith(".nii.gz") or p.name.lower().endswith(".nii"))
+                        )
+                    for npath in nii_candidates:
+                        raw_arr = np.asarray(nib.load(str(npath)).dataobj, dtype=np.int32)
+                        if (raw_arr > 0).any():
+                            local_canon, _ = split_bilateral_breast_mask(raw_arr)
+                            break
+            else:
+                single_candidates = [path_obj, Path(f"{path_obj}.nii.gz"), Path(f"{path_obj}.nii")]
+                if hasattr(api_ret, "dataobj"):
+                    arr = np.asarray(api_ret.dataobj, dtype=np.int32)
+                    if (arr > 0).any():
+                        local_canon, _ = split_bilateral_breast_mask(arr)
+                else:
+                    for sp in single_candidates:
+                        if sp.is_file():
+                            local_files.append(sp.name)
+                            arr = np.asarray(nib.load(str(sp)).dataobj, dtype=np.int32)
+                            if (arr > 0).any():
+                                local_canon, _ = split_bilateral_breast_mask(arr)
+                                break
+            return local_canon, local_files
+
+        breast_canon, found_files = _scan_breast_output(out_p, raw_out)
+        if (breast_canon is None or not (breast_canon > 0).any()) and not cli_stderr:
+            cli_bin = shutil.which("TotalSegmentator")
+            if cli_bin:
+                proc = subprocess.run(
+                    [
+                        cli_bin,
+                        "-i", str(input_nifti_path),
+                        "-o", str(out_p),
+                        "--task", "breasts",
+                        "--device", device,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if proc.stderr:
+                    cli_stderr = proc.stderr.strip()[:500]
+                breast_canon, found_files = _scan_breast_output(out_p, None)
 
         if breast_canon is None or not (breast_canon > 0).any():
             detail_msg = (
                 "TotalSegmentator `breasts` ran but returned no non-empty breast masks "
-                f"(files found: {found_files})."
+                f"(files found: {found_files}"
+                + (f"; stderr: {cli_stderr}" if cli_stderr else "")
+                + ")."
             )
             flag = UnableToAssessFlag(
                 region="thorax_breast_axilla",
@@ -444,6 +509,7 @@ def segment_breasts_subtask(
                 "status": "EMPTY_OUTPUT",
                 "task": "breasts",
                 "found_files": found_files,
+                "stderr": cli_stderr,
                 "organs_mapped": [],
                 "unable_to_assess": flag.to_dict(),
             }
@@ -465,22 +531,27 @@ def segment_breasts_subtask(
             "task": "breasts",
             "device": device,
             "totalseg_home_dir": str(ts_home),
+            "found_files": found_files,
+            "stderr": cli_stderr,
             "organs_mapped": mapped_names,
             "unable_to_assess": None,
         }
     except Exception as exc:
+        err_detail = f"{type(exc).__name__}: {exc}" + (f" | {cli_stderr}" if cli_stderr else "")
         flag = UnableToAssessFlag(
             region="thorax_breast_axilla",
             reason_code="MODEL_WEIGHTS_UNAVAILABLE",
-            detail=f"TotalSegmentator `breasts` failed ({type(exc).__name__}: {exc}).",
+            detail=f"TotalSegmentator `breasts` failed ({err_detail}).",
             affected_findings=("breast mass", "chest wall involvement"),
         )
         return existing_canonical_atlas, {
             "status": "FAILED_UNABLE_TO_ASSESS",
             "task": "breasts",
             "totalseg_home_dir": str(ts_home),
+            "found_files": found_files,
+            "stderr": cli_stderr,
             "organs_mapped": [],
-            "reason": f"{type(exc).__name__}: {exc}",
+            "reason": err_detail,
             "unable_to_assess": flag.to_dict(),
         }
     finally:

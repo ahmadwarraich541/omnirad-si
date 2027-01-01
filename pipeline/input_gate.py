@@ -238,6 +238,9 @@ def extract_dicom_gate_metadata(input_path: str | Path) -> Dict[str, Any]:
                 "ImageOrientationPatient": [float(x) for x in iop] if iop is not None and len(iop) >= 6 else None,
                 "ContrastBolusAgent": str(getattr(ds, "ContrastBolusAgent", "") or "").strip(),
                 "PatientAge": str(getattr(ds, "PatientAge", "") or "").strip(),
+                "StudyDate": str(getattr(ds, "StudyDate", "") or "").strip(),
+                "StudyInstanceUID": str(getattr(ds, "StudyInstanceUID", "") or "").strip(),
+                "SeriesInstanceUID": str(getattr(ds, "SeriesInstanceUID", "") or "").strip(),
                 "slice_count": len(dcm_files),
             }
         except Exception as exc:

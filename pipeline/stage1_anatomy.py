@@ -115,6 +115,68 @@ def align_label_map_nearest_neighbor(
     }
 
 
+def merge_canonical_organ_atlases(
+    primary_atlas: Optional[Any],
+    fallback_atlas: Optional[Any],
+    breast_atlas: Optional[Any] = None,
+    target_shape: Optional[Tuple[int, int, int]] = None,
+) -> Optional[Any]:
+    """
+    Safely merge canonical organ atlases (`1..18` + `breast_left=19`/`breast_right=20`):
+      - Aligns each non-`None` atlas to `target_shape` via nearest-neighbor (`order=0`).
+      - Starts from `primary_atlas` (e.g., TotalSegmentator `total`).
+      - Fills ONLY background (`0`) voxels from `fallback_atlas` (e.g., MONAI WholeBody CT).
+      - Finally fills ONLY remaining background (`0`) voxels from `breast_atlas` (IDs `19`/`20`),
+        guaranteeing breasts never overwrite lung/liver/heart/rib/spine IDs.
+    Supports both NumPy arrays and pure-Python nested 3D lists.
+    """
+    ref_atlas = primary_atlas if primary_atlas is not None else (
+        fallback_atlas if fallback_atlas is not None else breast_atlas
+    )
+    if ref_atlas is None:
+        return None
+    eff_shape = tuple(int(s) for s in (target_shape or _get_shape_3d(ref_atlas)))
+
+    p_al, _ = align_label_map_nearest_neighbor(primary_atlas, eff_shape) if primary_atlas is not None else (None, {})
+    f_al, _ = align_label_map_nearest_neighbor(fallback_atlas, eff_shape) if fallback_atlas is not None else (None, {})
+    b_al, _ = align_label_map_nearest_neighbor(breast_atlas, eff_shape) if breast_atlas is not None else (None, {})
+
+    try:
+        import numpy as np
+
+        merged = (
+            np.asarray(p_al, dtype=np.int32).copy()
+            if p_al is not None
+            else np.zeros(eff_shape, dtype=np.int32)
+        )
+        if f_al is not None:
+            fb = np.asarray(f_al, dtype=np.int32)
+            fill_fb = (merged == 0) & (fb > 0)
+            if fill_fb.any():
+                merged[fill_fb] = fb[fill_fb]
+        if b_al is not None:
+            br = np.asarray(b_al, dtype=np.int32)
+            fill_br = (merged == 0) & ((br == 19) | (br == 20))
+            if fill_br.any():
+                merged[fill_br] = br[fill_br]
+        return merged
+    except ImportError:
+        nx, ny, nz = eff_shape
+        merged_py = [[[0 for _ in range(nz)] for _ in range(ny)] for _ in range(nx)]
+        for x in range(nx):
+            for y in range(ny):
+                for z in range(nz):
+                    val = int(p_al[x][y][z]) if p_al is not None else 0
+                    if val == 0 and f_al is not None:
+                        val = int(f_al[x][y][z])
+                    if val == 0 and b_al is not None:
+                        bv = int(b_al[x][y][z])
+                        if bv in (19, 20):
+                            val = bv
+                    merged_py[x][y][z] = val
+        return merged_py
+
+
 def fuse_anatomical_atlases(
     monai_label_map: Optional[Any],
     vista3d_label_map: Optional[Any] = None,

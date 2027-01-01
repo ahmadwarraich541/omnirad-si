@@ -225,10 +225,16 @@ class TestNumericGuardAndSandbox(unittest.TestCase):
 
 class TestCommercialCleanAndGovernance(unittest.TestCase):
     def test_static_expulsion_audit_across_production_trees(self) -> None:
-        expelled_pattern = re.compile(
-            r"(biomedparse|ct_chat|ct-chat|ct-clip|m3d_lamed|m3dlamed|med3dvlm|ctmr|\b26b\b|urdu|[\u0600-\u06ff])",
+        always_expelled_pattern = re.compile(
+            r"(biomedparse|ct_chat|ct-chat|ct-clip|m3d_lamed|m3dlamed|med3dvlm|ctmr|urdu|[\u0600-\u06ff])",
             flags=re.IGNORECASE,
         )
+        # Sprint 6: configurable opt-in 26B MoE orchestrator identifiers strictly scoped to two files only
+        moe_26b_pattern = re.compile(r"\b26b\b", flags=re.IGNORECASE)
+        moe_26b_allowed_files = {
+            "config/profiles.py",
+            "pipeline/orchestrator.py",
+        }
         # Allowlist strictly for docstrings / negative-control router docs referencing disabled status in profiles.py
         allowed_doc_lines = {
             "config/profiles.py": {
@@ -250,9 +256,13 @@ class TestCommercialCleanAndGovernance(unittest.TestCase):
                     for idx, line in enumerate(fp.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
                         if line.strip() in allowed_doc_lines.get(rel, set()):
                             continue
-                        m = expelled_pattern.search(line)
+                        m = always_expelled_pattern.search(line)
                         if m:
                             hits.append(f"{rel}:{idx} [{m.group(0)}]: {line.strip()}")
+                        if rel not in moe_26b_allowed_files:
+                            m26 = moe_26b_pattern.search(line)
+                            if m26:
+                                hits.append(f"{rel}:{idx} [{m26.group(0)} outside allowlist]: {line.strip()}")
         self.assertEqual(hits, [], msg=f"Expelled strings found in production code:\n" + "\n".join(hits))
 
         # Quarantined research modules must carry PRODUCTION_DISABLED = True

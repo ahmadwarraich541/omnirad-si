@@ -16,6 +16,7 @@ Strictly Commercial-Clean, CT-Only, and English-Only:
 
 from __future__ import annotations
 
+import ast
 import ctypes
 import dataclasses
 import functools
@@ -232,18 +233,20 @@ def encode_head_ct_slice_medgemma2_rgb(hu_slice_2d: Any) -> Any:
 
 
 def strip_thinking_channel(raw_text: str) -> Tuple[str, Optional[str]]:
-    """Strip MedGemma 2 `<|channel>thought...<channel|>` and legacy `<unused94>` thought blocks."""
+    """Strip MedGemma 2 `<|channel>thought...<channel|>`, `<unused94>...<unused95>`, and `<thought>/<think>` blocks."""
     if not isinstance(raw_text, str):
         return "", None
     traces: List[str] = []
     cleaned = raw_text
 
-    for pattern in (
-        r"<\|channel>\s*thought(.*?)<channel\|>",
-        r"<\|channel>thought(.*?)(?=\{|\Z)",
-        r"<unused94>thought(.*?)<unused95>",
-        r"<unused94>thought(.*?)(?=\{|\Z)",
-    ):
+    # 1. Strip closed thought blocks FIRST so JSON examples inside thoughts never leak out
+    closed_patterns = (
+        r"<\|channel>\s*thought\b(.*?)<channel\|>",
+        r"<unused94>\s*(?:thought\b)?(.*?)<unused95>",
+        r"<thought>(.*?)</thought>",
+        r"<think>(.*?)</think>",
+    )
+    for pattern in closed_patterns:
         matches = re.findall(pattern, cleaned, flags=re.DOTALL | re.IGNORECASE)
         for m in matches:
             m_clean = m.strip()
@@ -251,7 +254,32 @@ def strip_thinking_channel(raw_text: str) -> Tuple[str, Optional[str]]:
                 traces.append(m_clean)
         cleaned = re.sub(pattern, "", cleaned, flags=re.DOTALL | re.IGNORECASE)
 
-    for tok in ("<|channel>", "<channel|>", "<unused94>", "<unused95>", "<unused94>thought"):
+    # 2. Only AFTER closed blocks are removed, strip unclosed/truncated thought blocks
+    unclosed_patterns = (
+        r"<\|channel>\s*thought\b(.*)\Z",
+        r"<unused94>\s*(?:thought\b)?(.*)\Z",
+        r"<thought>(.*)\Z",
+        r"<think>(.*)\Z",
+    )
+    for pattern in unclosed_patterns:
+        matches = re.findall(pattern, cleaned, flags=re.DOTALL | re.IGNORECASE)
+        for m in matches:
+            m_clean = m.strip()
+            if m_clean:
+                traces.append(m_clean)
+        cleaned = re.sub(pattern, "", cleaned, flags=re.DOTALL | re.IGNORECASE)
+
+    for tok in (
+        "<|channel>",
+        "<channel|>",
+        "<unused94>",
+        "<unused95>",
+        "<unused94>thought",
+        "<thought>",
+        "</thought>",
+        "<think>",
+        "</think>",
+    ):
         cleaned = cleaned.replace(tok, "")
 
     return cleaned.strip(), ("\n---\n".join(traces) if traces else None)
@@ -282,6 +310,8 @@ def build_medgemma2_multimodal_messages(
             f"{bladder_ctx.get('bladder_z_max')} (volume {bladder_ctx.get('volume_cc')} cc). "
             "Do NOT misclassify the normal urine-filled urinary bladder on pelvic slices as ascites."
         )
+    if ctx.get("clinical_context_summary"):
+        ctx_lines.append(f"Structured Clinical Context: {ctx['clinical_context_summary']}")
     if ctx.get("stage1_summary"):
         ctx_lines.append(f"Quantitative Atlas Summary: {ctx['stage1_summary']}")
     ctx_lines.append(f"(Visual budget target: max_soft_tokens={int(max_soft_tokens)} per slice.)")
@@ -1014,6 +1044,7 @@ class MedGemma2VLM(Base3DCTModel):
             slice_indices_inspected=z_indices,
             tokens_per_slice=self.max_soft_tokens,
             latency_sec=round(time.perf_counter() - t0, 4),
+            thinking_trace_hint=thinking_trace,
         )
         if thinking_trace and not res.thinking_trace:
             return CandidateVerificationResult(
@@ -1365,35 +1396,73 @@ def build_candidate_verifier_prompt(candidate: CandidateFinding, clinical_indica
     )
 
 
-def _extract_first_json_object(text: str) -> Optional[Dict[str, Any]]:
-    """Extract the first valid JSON object from raw VLM text (tolerating fenced code blocks)."""
-    if not text:
+def _safe_eval_dict_blob(blob: str) -> Optional[Dict[str, Any]]:
+    """Parse a JSON or single-quoted Pythonic dict blob with trailing-comma tolerance."""
+    if not blob:
         return None
-    cleaned = re.sub(r"```(?:json)?", "", text, flags=re.IGNORECASE).replace("```", "").strip()
+    normalized = re.sub(r",\s*([}\]])", r"\1", blob.strip())
     try:
-        parsed = json.loads(cleaned)
+        parsed = json.loads(normalized)
         if isinstance(parsed, dict):
             return parsed
     except json.JSONDecodeError:
         pass
+    # Safe literal_eval fallback for single-quoted pseudo-JSON (converting bare null/true/false outside quotes)
+    try:
+        py_blob = re.sub(
+            r'("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\')|\b(null|true|false)\b',
+            lambda m: m.group(1) if m.group(1) is not None else {"null": "None", "true": "True", "false": "False"}[m.group(2).lower()],
+            normalized,
+            flags=re.IGNORECASE,
+        )
+        parsed_py = ast.literal_eval(py_blob)
+        if isinstance(parsed_py, dict):
+            return parsed_py
+    except (ValueError, SyntaxError):
+        pass
+    return None
+
+
+def _extract_first_json_object(text: str) -> Optional[Dict[str, Any]]:
+    """Extract the first valid JSON/dict object from raw VLM text (tolerating fenced blocks & trailing commas)."""
+    if not text:
+        return None
+    cleaned = re.sub(r"```(?:json)?", "", text, flags=re.IGNORECASE).replace("```", "").strip()
+    direct = _safe_eval_dict_blob(cleaned)
+    if direct is not None:
+        return direct
 
     start = cleaned.find("{")
     while start != -1:
         depth = 0
+        in_quote: Optional[str] = None
+        escaped = False
         for idx in range(start, len(cleaned)):
             ch = cleaned[idx]
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\" and in_quote is not None:
+                escaped = True
+                continue
+            if ch in ('"', "'"):
+                if in_quote is None:
+                    in_quote = ch
+                elif in_quote == ch:
+                    in_quote = None
+                continue
+            if in_quote is not None:
+                continue
             if ch == "{":
                 depth += 1
             elif ch == "}":
                 depth -= 1
                 if depth == 0:
                     blob = cleaned[start : idx + 1]
-                    try:
-                        parsed = json.loads(blob)
-                        if isinstance(parsed, dict):
-                            return parsed
-                    except json.JSONDecodeError:
-                        break
+                    parsed = _safe_eval_dict_blob(blob)
+                    if parsed is not None:
+                        return parsed
+                    break
         start = cleaned.find("{", start + 1)
     return None
 
@@ -1401,7 +1470,7 @@ def _extract_first_json_object(text: str) -> Optional[Dict[str, Any]]:
 def _extract_json_or_kv_fallback(text: str) -> Optional[Dict[str, Any]]:
     """
     Hardened parser attempting:
-      1. Standard / fenced / balanced-brace JSON extraction.
+      1. Standard / fenced / trailing-comma / single-quoted / balanced-brace dict extraction.
       2. Truncated-JSON closing repair (missing closing quote/brace from token cap).
       3. Key-value regex extraction for `verifier_status`/`verdict`, `artifact_subtype`,
          `confidence`/`verifier_raw_score`, and `clinical_description`.
@@ -1411,38 +1480,35 @@ def _extract_json_or_kv_fallback(text: str) -> Optional[Dict[str, Any]]:
         return parsed
 
     cleaned = re.sub(r"```(?:json)?", "", str(text or ""), flags=re.IGNORECASE).replace("```", "").strip()
-    # 2. Truncated JSON repair
+    # 2. Truncated JSON repair (e.g., cut off mid-sentence at 224 tokens)
     if "{" in cleaned:
-        frag = cleaned[cleaned.find("{") :].rstrip(", \n\t")
-        for suffix in ('"}', '"} }', "}", 'null}'):
-            try:
-                cand_obj = json.loads(frag + suffix)
-                if isinstance(cand_obj, dict) and (
-                    "verifier_status" in cand_obj or "verdict" in cand_obj
-                ):
-                    return cand_obj
-            except json.JSONDecodeError:
-                continue
+        frag = cleaned[cleaned.find("{") :].rstrip("\\, \n\t:")
+        for suffix in ('"}', "'}", '"} }', "}", "null}", '""}'):
+            cand_obj = _safe_eval_dict_blob(frag + suffix)
+            if isinstance(cand_obj, dict) and (
+                "verifier_status" in cand_obj or "verdict" in cand_obj
+            ):
+                return cand_obj
 
-    # 3. Structured key-value regex fallback
+    # 3. Structured key-value regex fallback (single or double quotes, null or None)
     out: Dict[str, Any] = {}
     m_stat = re.search(
-        r'"?(?:verifier_status|verdict)"?\s*[:=]\s*"?(VERIFIED_FINDING|LIKELY_ARTIFACT|INDETERMINATE|VERIFIED|ARTIFACT)"?',
+        r"""['"]?(?:verifier_status|verdict)['"]?\s*[:=]\s*['"]?(VERIFIED_FINDING|LIKELY_ARTIFACT|INDETERMINATE|VERIFIED|ARTIFACT)['"]?""",
         cleaned,
         flags=re.IGNORECASE,
     )
     if m_stat:
         out["verifier_status"] = m_stat.group(1).upper()
         m_art = re.search(
-            r'"?(?:artifact_subtype|artifact_reason)"?\s*[:=]\s*(null|"?[a-zA-Z0-9_\- ]+"?)',
+            r"""['"]?(?:artifact_subtype|artifact_reason)['"]?\s*[:=]\s*(null|none|['"]?[a-zA-Z0-9_\- ]+['"]?)""",
             cleaned,
             flags=re.IGNORECASE,
         )
         if m_art:
-            raw_a = m_art.group(1).strip().strip('"')
-            out["artifact_subtype"] = None if raw_a.lower() == "null" else raw_a
+            raw_a = m_art.group(1).strip().strip("'\"")
+            out["artifact_subtype"] = None if raw_a.lower() in {"null", "none"} else raw_a
         m_conf = re.search(
-            r'"?(?:confidence|verifier_raw_score|score)"?\s*[:=]\s*(-?\d+(?:\.\d+)?)',
+            r"""['"]?(?:confidence|verifier_raw_score|score)['"]?\s*[:=]\s*(-?\d+(?:\.\d+)?)""",
             cleaned,
             flags=re.IGNORECASE,
         )
@@ -1452,12 +1518,12 @@ def _extract_json_or_kv_fallback(text: str) -> Optional[Dict[str, Any]]:
             except ValueError:
                 pass
         m_desc = re.search(
-            r'"?(?:clinical_description|description)"?\s*[:=]\s*"([^"\n}]*)',
+            r"""['"]?(?:clinical_description|description)['"]?\s*[:=]\s*(['"])(.*?)(?:\1|\Z)""",
             cleaned,
-            flags=re.IGNORECASE,
+            flags=re.IGNORECASE | re.DOTALL,
         )
-        if m_desc and m_desc.group(1).strip():
-            out["clinical_description"] = m_desc.group(1).strip()
+        if m_desc and m_desc.group(2).strip():
+            out["clinical_description"] = m_desc.group(2).strip().rstrip("}")
         return out
     return None
 
@@ -1469,6 +1535,7 @@ def parse_candidate_verification_output(
     slice_indices_inspected: Sequence[int],
     tokens_per_slice: int,
     latency_sec: float = 0.0,
+    thinking_trace_hint: Optional[str] = None,
 ) -> CandidateVerificationResult:
     """
     Strictly parse MedGemma 2 candidate-verifier JSON into `CandidateVerificationResult`.
@@ -1478,7 +1545,15 @@ def parse_candidate_verification_output(
       `CandidateFinding` remains immutable.
     """
     cleaned, thinking_trace = strip_thinking_channel(str(raw_text or ""))
+    eff_trace = thinking_trace or thinking_trace_hint
     payload = _extract_json_or_kv_fallback(cleaned)
+
+    def _build_preview() -> str:
+        if cleaned:
+            return cleaned[:300]
+        if eff_trace:
+            return f"[TRUNCATED_IN_THOUGHT] {eff_trace}"[:300]
+        return str(raw_text or "")[:300]
 
     if payload is None:
         return CandidateVerificationResult(
@@ -1492,18 +1567,22 @@ def parse_candidate_verification_output(
             slice_indices_inspected=tuple(int(z) for z in slice_indices_inspected),
             tokens_per_slice=int(tokens_per_slice),
             verifier_raw_score=None,
-            thinking_trace=thinking_trace,
+            thinking_trace=eff_trace,
             latency_sec=float(latency_sec),
-            raw_output_preview=cleaned[:300] if cleaned else "",
+            raw_output_preview=_build_preview(),
         )
 
     raw_verdict = str(payload.get("verdict") or payload.get("verifier_status") or "").strip().upper()
+    unrecognized_verdict = False
     if raw_verdict in {"VERIFIED_FINDING", "VERIFIED", "CONFIRMED_VISUAL", "TRUE_FINDING"}:
         verdict = "VERIFIED_FINDING"
     elif raw_verdict in {"LIKELY_ARTIFACT", "ARTIFACT", "FALSE_POSITIVE"}:
         verdict = "LIKELY_ARTIFACT"
+    elif raw_verdict == "INDETERMINATE":
+        verdict = "INDETERMINATE"
     else:
         verdict = "INDETERMINATE"
+        unrecognized_verdict = True
 
     artifact_subtype: Optional[str] = None
     if verdict == "LIKELY_ARTIFACT":
@@ -1552,6 +1631,7 @@ def parse_candidate_verification_output(
         slice_indices_inspected=tuple(int(z) for z in slice_indices_inspected),
         tokens_per_slice=int(tokens_per_slice),
         verifier_raw_score=raw_score_val,
-        thinking_trace=thinking_trace,
+        thinking_trace=eff_trace,
         latency_sec=float(latency_sec),
+        raw_output_preview=_build_preview() if unrecognized_verdict else None,
     )

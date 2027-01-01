@@ -25,7 +25,7 @@ UnableReasonCode = Literal[
     "MODEL_WEIGHTS_UNAVAILABLE",
     "OOD_REJECTED",
 ]
-LongitudinalStatus = Literal["NEW", "STABLE", "ENLARGING", "REGRESSING", "UNABLE_TO_COMPARE"]
+LongitudinalStatus = Literal["NEW", "RESOLVED", "STABLE", "ENLARGING", "REGRESSING", "UNABLE_TO_COMPARE"]
 FeedbackDecision = Literal["ACCEPT", "EDIT", "REJECT"]
 
 VALID_ANATOMICAL_REGIONS = frozenset({"thorax_breast_axilla", "abdomen", "pelvis_bones", "head_ich"})
@@ -42,7 +42,9 @@ UNABLE_REASON_CODES = frozenset(
     }
 )
 VALID_CALIBRATION_STATUSES = frozenset({"CALIBRATED", "UNCALIBRATED", "DETERMINISTIC_RULE"})
-VALID_LONGITUDINAL_STATUSES = frozenset({"NEW", "STABLE", "ENLARGING", "REGRESSING", "UNABLE_TO_COMPARE"})
+VALID_LONGITUDINAL_STATUSES = frozenset({"NEW", "RESOLVED", "STABLE", "ENLARGING", "REGRESSING", "UNABLE_TO_COMPARE"})
+VALID_LATERALITIES = frozenset({"left", "right", "bilateral", "midline", "unspecified"})
+VALID_POLARITIES = frozenset({"present", "absent", "uncertain"})
 VALID_FEEDBACK_DECISIONS = frozenset({"ACCEPT", "EDIT", "REJECT"})
 
 
@@ -586,3 +588,125 @@ def native_to_coarse_bbox(
     return _map_bbox_between_grids(
         bbox_native, native_affine, coarse_affine, coarse_shape_xyz, pad_mm=pad_mm, dst_spacing_mm=coarse_spacing_mm
     )
+
+
+# -----------------------------------------------------------------------------
+# OmniRad SI v4.1 Sprint 5: Attribute-Aware Finding & Longitudinal Contracts
+# -----------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class FindingAttributeRecord:
+    """Structured QureRadEmbed-style finding representation across 3D masks and prior text reports."""
+
+    finding_id: str
+    organ: str
+    subregion_lobe: str = "unspecified"
+    laterality: str = "unspecified"
+    finding_category: str = "unspecified"
+    morphology_attenuation: str = "unspecified"
+    max_diameter_mm: Optional[float] = None
+    volume_cc: Optional[float] = None
+    certainty_status: str = "INDETERMINATE"
+    polarity: str = "present"
+    study_date: Optional[str] = None
+    source: str = "current_3d"
+
+    def __post_init__(self) -> None:
+        lat = str(self.laterality or "unspecified").strip().lower()
+        if lat not in VALID_LATERALITIES:
+            lat = "unspecified"
+        object.__setattr__(self, "laterality", lat)
+        pol = str(self.polarity or "present").strip().lower()
+        if pol not in VALID_POLARITIES:
+            pol = "present"
+        object.__setattr__(self, "polarity", pol)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, payload: Dict[str, Any]) -> "FindingAttributeRecord":
+        return cls(
+            finding_id=str(payload["finding_id"]),
+            organ=str(payload.get("organ") or "unspecified"),
+            subregion_lobe=str(payload.get("subregion_lobe") or "unspecified"),
+            laterality=str(payload.get("laterality") or "unspecified"),
+            finding_category=str(payload.get("finding_category") or "unspecified"),
+            morphology_attenuation=str(payload.get("morphology_attenuation") or "unspecified"),
+            max_diameter_mm=(
+                float(payload["max_diameter_mm"]) if payload.get("max_diameter_mm") is not None else None
+            ),
+            volume_cc=float(payload["volume_cc"]) if payload.get("volume_cc") is not None else None,
+            certainty_status=str(payload.get("certainty_status") or "INDETERMINATE"),
+            polarity=str(payload.get("polarity") or "present"),
+            study_date=str(payload["study_date"]) if payload.get("study_date") is not None else None,
+            source=str(payload.get("source") or "current_3d"),
+        )
+
+
+@dataclass(frozen=True)
+class LongitudinalDeltaRecord:
+    """Deterministic RECIST 1.1 & volumetric delta between matched current and prior findings."""
+
+    current_finding_id: Optional[str]
+    prior_finding_id: Optional[str]
+    organ: str
+    laterality: str
+    finding_category: str
+    status: LongitudinalStatus
+    current_diameter_mm: Optional[float] = None
+    prior_diameter_mm: Optional[float] = None
+    diameter_delta_mm: Optional[float] = None
+    diameter_delta_pct: Optional[float] = None
+    current_volume_cc: Optional[float] = None
+    prior_volume_cc: Optional[float] = None
+    volume_delta_cc: Optional[float] = None
+    volume_delta_pct: Optional[float] = None
+    interval_days: Optional[int] = None
+    volume_doubling_time_days: Optional[float] = None
+    warped_iou: Optional[float] = None
+    attribute_similarity: Optional[float] = None
+    fused_match_score: Optional[float] = None
+    registration_method: str = "unavailable"
+    deformable_registration_used: bool = False
+    disclosure_note: str = ""
+
+    def __post_init__(self) -> None:
+        if self.status not in VALID_LONGITUDINAL_STATUSES:
+            raise ValueError(
+                f"Invalid LongitudinalDeltaRecord status '{self.status}'. "
+                f"Valid: {sorted(VALID_LONGITUDINAL_STATUSES)}"
+            )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, payload: Dict[str, Any]) -> "LongitudinalDeltaRecord":
+        def _opt_f(k: str) -> Optional[float]:
+            return float(payload[k]) if payload.get(k) is not None else None
+
+        return cls(
+            current_finding_id=str(payload["current_finding_id"]) if payload.get("current_finding_id") is not None else None,
+            prior_finding_id=str(payload["prior_finding_id"]) if payload.get("prior_finding_id") is not None else None,
+            organ=str(payload.get("organ") or "unspecified"),
+            laterality=str(payload.get("laterality") or "unspecified"),
+            finding_category=str(payload.get("finding_category") or "unspecified"),
+            status=payload["status"],
+            current_diameter_mm=_opt_f("current_diameter_mm"),
+            prior_diameter_mm=_opt_f("prior_diameter_mm"),
+            diameter_delta_mm=_opt_f("diameter_delta_mm"),
+            diameter_delta_pct=_opt_f("diameter_delta_pct"),
+            current_volume_cc=_opt_f("current_volume_cc"),
+            prior_volume_cc=_opt_f("prior_volume_cc"),
+            volume_delta_cc=_opt_f("volume_delta_cc"),
+            volume_delta_pct=_opt_f("volume_delta_pct"),
+            interval_days=int(payload["interval_days"]) if payload.get("interval_days") is not None else None,
+            volume_doubling_time_days=_opt_f("volume_doubling_time_days"),
+            warped_iou=_opt_f("warped_iou"),
+            attribute_similarity=_opt_f("attribute_similarity"),
+            fused_match_score=_opt_f("fused_match_score"),
+            registration_method=str(payload.get("registration_method") or "unavailable"),
+            deformable_registration_used=bool(payload.get("deformable_registration_used", False)),
+            disclosure_note=str(payload.get("disclosure_note") or ""),
+        )
