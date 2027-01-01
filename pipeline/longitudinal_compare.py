@@ -25,6 +25,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from pipeline.attribute_embedder import (
     AttributeAwareFindingEmbedder,
     check_symbolic_compatibility,
+    normalize_finding_category,
+    normalize_organ_compartment,
 )
 from pipeline.resource_guard import reclaim_stage_memory, stage_resource_monitor
 from pipeline.schemas import (
@@ -212,17 +214,44 @@ def compute_recist_delta(
             if denom > 1e-6:
                 vdt_days = round(float(interval) * math.log(2.0) / denom, 1)
 
+    eff_org = normalize_organ_compartment(current.organ if current.organ != "unspecified" else prior.organ)
+    raw_cats = {
+        str(current.finding_category or "").strip().lower(),
+        str(prior.finding_category or "").strip().lower(),
+        normalize_finding_category(current.finding_category),
+        normalize_finding_category(prior.finding_category),
+    }
+    is_lung_nodule = (eff_org == "lung") and bool(
+        raw_cats & {"nodule", "pulmonary_nodule", "lung_nodule", "mass"}
+    )
+
     status = "STABLE"
-    if d_delta_pct is not None and d_delta_mm is not None:
-        if d_delta_pct >= 20.0 and d_delta_mm >= 5.0:
-            status = "ENLARGING"
-        elif d_delta_pct <= -30.0:
-            status = "REGRESSING"
-    elif v_delta_pct is not None:
-        if v_delta_pct >= 25.0:
-            status = "ENLARGING"
-        elif v_delta_pct <= -30.0:
-            status = "REGRESSING"
+    if is_lung_nodule:
+        growth_criteria = "lung_rads_fleischner_1.5mm"
+        if d_delta_mm is not None:
+            if d_delta_mm >= 1.5:
+                status = "ENLARGING"
+            elif d_delta_mm <= -1.5:
+                status = "REGRESSING"
+            else:
+                status = "STABLE"
+        elif v_delta_pct is not None:
+            if v_delta_pct >= 25.0:
+                status = "ENLARGING"
+            elif v_delta_pct <= -30.0:
+                status = "REGRESSING"
+    else:
+        growth_criteria = "recist_1_1"
+        if d_delta_pct is not None and d_delta_mm is not None:
+            if d_delta_pct >= 20.0 and d_delta_mm >= 5.0:
+                status = "ENLARGING"
+            elif d_delta_pct <= -30.0:
+                status = "REGRESSING"
+        elif v_delta_pct is not None:
+            if v_delta_pct >= 25.0:
+                status = "ENLARGING"
+            elif v_delta_pct <= -30.0:
+                status = "REGRESSING"
 
     return LongitudinalDeltaRecord(
         current_finding_id=current.finding_id,
@@ -247,6 +276,7 @@ def compute_recist_delta(
         registration_method=registration_method,
         deformable_registration_used=bool(deformable_registration_used),
         disclosure_note=disclosure_note,
+        growth_criteria=growth_criteria,
     )
 
 
@@ -257,6 +287,9 @@ def compare_longitudinal_report_only(
     min_match_score: float = 0.45,
 ) -> Dict[str, Any]:
     """Mode 2: Hard-gated attribute matching against prior radiology report text only."""
+    current_records = [
+        r for r in current_records if str(getattr(r, "certainty_status", "") or "").strip().upper() != "LIKELY_ARTIFACT"
+    ]
     emb = embedder or AttributeAwareFindingEmbedder()
     disclosure = "Matched against prior report text only; verify slice-by-slice on prior PACS images."
     n_cur = len(current_records)
@@ -355,6 +388,9 @@ def compare_longitudinal_dicom(
     Fail-safe default emits `UNABLE_TO_COMPARE` when `uniGradICON` is unavailable; permits
     `SimpleITK` 3D affine strictly behind explicit `allow_affine_fallback=True`.
     """
+    current_records = [
+        r for r in current_records if str(getattr(r, "certainty_status", "") or "").strip().upper() != "LIKELY_ARTIFACT"
+    ]
     has_unigradicon = (deformable_register_fn is not None) or (importlib.util.find_spec("unigradicon") is not None)
     reg_method = ""
     deformable_used = False

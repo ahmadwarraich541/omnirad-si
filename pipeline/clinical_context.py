@@ -43,6 +43,35 @@ _LAB_PATTERNS: Tuple[Tuple[str, str], ...] = (
 )
 
 _DATE_RE = re.compile(r"\b(20\d{2}[-/]\d{2}[-/]\d{2}|19\d{2}[-/]\d{2}[-/]\d{2})\b")
+_MONTH_MAP: Dict[str, int] = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
+    "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+}
+_DMY_NATURAL_RE = re.compile(
+    r"\b(\d{1,2})\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
+    r"aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[,]?\s+(19\d{2}|20\d{2})\b",
+    re.IGNORECASE,
+)
+_MDY_NATURAL_RE = re.compile(
+    r"\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
+    r"aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{1,2})[,]?\s+(19\d{2}|20\d{2})\b",
+    re.IGNORECASE,
+)
+_SURGERY_KW_RE = re.compile(
+    r"\b(lumpectomy|mastectomy|wide\s+local\s+excision|breast[- ]conserving\s+surgery|"
+    r"hemicolectomy|colectomy|nephrectomy|hepatectomy|lobectomy|pneumonectomy|"
+    r"whipple|pancreatectomy|cholecystectomy|hysterectomy|oophorectomy|resection)\b",
+    re.IGNORECASE,
+)
+_ONCOLOGY_KW_RE = re.compile(
+    r"\b(adenocarcinoma|carcinoma|cancer|malignancy|metastasis|metastatic|lymphoma|"
+    r"sarcoma|melanoma|neoplasm|chemotherapy|radiotherapy|radiation\s+therapy|"
+    r"immunotherapy|oncology|lumpectomy|mastectomy)\b",
+    re.IGNORECASE,
+)
+_NEG_CLAUSE_RE = re.compile(r"\b(?:no\s+prior|no\s+history\s+of|without|denies|negative\s+for)\b", re.IGNORECASE)
 _DIAM_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(mm|cm)\b", re.IGNORECASE)
 _VOL_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(cc|ml)\b", re.IGNORECASE)
 _NEG_PRIOR_RE = re.compile(
@@ -66,6 +95,58 @@ def scrub_pii_text(text: str) -> str:
     s = re.sub(r"(?:\+?92[\s\-]?)?0?3\d{2}[\s\-]?\d{7}\b", "[REDACTED_PHONE]", s)
     s = re.sub(r"\b\d{3}[-.\s]\d{3}[-.\s]\d{4}\b", "[REDACTED_PHONE]", s)
     return s.strip()
+
+
+def extract_normalized_date(text: str) -> Optional[str]:
+    """Extract and normalize ISO (`YYYY-MM-DD`), `DD Month YYYY`, or `Month DD, YYYY` dates."""
+    s = str(text or "")
+    m_iso = _DATE_RE.search(s)
+    if m_iso:
+        return m_iso.group(1).replace("/", "-")
+    m_dmy = _DMY_NATURAL_RE.search(s)
+    if m_dmy:
+        day = int(m_dmy.group(1))
+        mon = _MONTH_MAP.get(m_dmy.group(2).lower())
+        yr = int(m_dmy.group(3))
+        if mon and 1 <= day <= 31:
+            return f"{yr:04d}-{mon:02d}-{day:02d}"
+    m_mdy = _MDY_NATURAL_RE.search(s)
+    if m_mdy:
+        mon = _MONTH_MAP.get(m_mdy.group(1).lower())
+        day = int(m_mdy.group(2))
+        yr = int(m_mdy.group(3))
+        if mon and 1 <= day <= 31:
+            return f"{yr:04d}-{mon:02d}-{day:02d}"
+    return None
+
+
+def extract_surgeries_and_oncology_from_text(
+    text: str,
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Deterministically extract non-negated surgical procedures and oncology history from free text."""
+    surgeries: List[Dict[str, Any]] = []
+    oncology: List[str] = []
+    scrubbed = scrub_pii_text(text)
+    if not scrubbed:
+        return surgeries, oncology
+
+    clauses = [c.strip(" .") for c in re.split(r"[;\n]+|(?<=[.!?])\s+", scrubbed) if c.strip(" .")]
+    for cl in clauses:
+        if _NEG_CLAUSE_RE.search(cl):
+            continue
+        m_sx = _SURGERY_KW_RE.search(cl)
+        if m_sx:
+            surgeries.append(
+                {
+                    "procedure": cl,
+                    "procedure_type": m_sx.group(1).lower(),
+                    "date": extract_normalized_date(cl),
+                    "laterality": normalize_laterality(cl),
+                }
+            )
+        if _ONCOLOGY_KW_RE.search(cl):
+            oncology.append(cl)
+    return surgeries, oncology
 
 
 def extract_labs_from_text(text: str) -> Tuple[Dict[str, Dict[str, Any]], bool]:
@@ -243,9 +324,7 @@ def parse_prior_report_findings(
 
     eff_date = study_date
     if eff_date is None:
-        m_dt = _DATE_RE.search(scrubbed)
-        if m_dt:
-            eff_date = m_dt.group(1).replace("/", "-")
+        eff_date = extract_normalized_date(scrubbed)
 
     records: List[FindingAttributeRecord] = []
     sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", scrubbed) if s.strip()]
@@ -325,6 +404,9 @@ def ingest_clinical_context(
         ind_labs, ind_renal = extract_labs_from_text(ind_scrubbed)
         labs.update(ind_labs)
         renal_risk_flag = renal_risk_flag or ind_renal
+        ind_sx, ind_onc = extract_surgeries_and_oncology_from_text(ind_scrubbed)
+        prior_surgeries.extend(ind_sx)
+        oncology_history.extend(ind_onc)
 
     if fhir_json_path is not None:
         fhir_p = Path(fhir_json_path)
@@ -368,10 +450,32 @@ def ingest_clinical_context(
             unable_flags.append(p_flag.to_dict())
         elif p_txt:
             source_types.append("prior_report")
+            p_sx, p_onc = extract_surgeries_and_oncology_from_text(p_txt)
+            prior_surgeries.extend(p_sx)
+            oncology_history.extend(p_onc)
             pdt, recs = parse_prior_report_findings(p_txt, study_date=prior_study_date)
             if pdt and not prior_study_date:
                 prior_study_date = pdt
             prior_report_findings.extend(recs)
+
+    # Deduplicate prior_surgeries and oncology_history while preserving order
+    dedup_sx: List[Dict[str, Any]] = []
+    seen_sx = set()
+    for s in prior_surgeries:
+        key = (str(s.get("procedure") or "").lower(), str(s.get("date") or ""), str(s.get("laterality") or ""))
+        if key not in seen_sx:
+            seen_sx.add(key)
+            dedup_sx.append(s)
+    prior_surgeries = dedup_sx
+
+    dedup_onc: List[str] = []
+    seen_onc = set()
+    for o in oncology_history:
+        ok = str(o).strip().lower()
+        if ok and ok not in seen_onc:
+            seen_onc.add(ok)
+            dedup_onc.append(o)
+    oncology_history = dedup_onc
 
     combined_ctx_txt = " ".join(
         [ind_scrubbed]
@@ -383,10 +487,15 @@ def ingest_clinical_context(
     )
 
     prompt_bits: List[str] = []
+    if ind_scrubbed:
+        prompt_bits.append(f"Indication: {ind_scrubbed}")
     if oncology_history:
         prompt_bits.append(f"Oncology history: {'; '.join(oncology_history[:4])}")
     if prior_surgeries:
-        sx = [f"{s.get('procedure')} ({s.get('date') or 'date n/a'})" for s in prior_surgeries[:3]]
+        sx = [
+            f"{s.get('procedure')} (laterality={s.get('laterality') or 'unspecified'}, date={s.get('date') or 'date n/a'})"
+            for s in prior_surgeries[:3]
+        ]
         prompt_bits.append(f"Prior surgery: {'; '.join(sx)}")
     if labs:
         lb_s = ", ".join(f"{k}={v['value']}{(' ' + v['unit']) if v.get('unit') else ''}" for k, v in sorted(labs.items()))

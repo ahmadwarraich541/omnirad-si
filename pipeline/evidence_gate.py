@@ -178,7 +178,7 @@ def _extract_tokens(text: str) -> Set[str]:
 
 def _norm_verifier_status(raw: Any, default: str = "INDETERMINATE") -> str:
     s = str(raw or "").strip().upper()
-    if s in {"VERIFIED_FINDING", "LIKELY_ARTIFACT", "INDETERMINATE", "SKIPPED"}:
+    if s in {"VERIFIED_FINDING", "LIKELY_ARTIFACT", "INDETERMINATE", "UNVERIFIED_CANDIDATE", "SKIPPED"}:
         return s
     if "HIGH_CONFIDENCE" in s or s == "VERIFIED":
         return "VERIFIED_FINDING"
@@ -265,7 +265,7 @@ def build_evidence_registry(
         vol = cd.get("volume_cc")
         meas_val = float(diam) if diam is not None else (float(vol) if vol is not None else None)
         meas_unit = "mm" if diam is not None else ("cc" if vol is not None else None)
-        z_sl = cd.get("peak_z_native") if cd.get("peak_z_native") is not None else cd.get("peak_z_coarse")
+        z_sl = cd.get("peak_z_coarse") if cd.get("peak_z_coarse") is not None else cd.get("peak_z_native")
         link = EvidenceLink(
             finding_id=fid,
             region=str(cd.get("region") or _infer_region_from_text(f"{ftype} {loc}")),
@@ -530,20 +530,40 @@ def build_evidence_registry(
     }
 
 
+_LEAD_TAGGED_LINE_RE = re.compile(
+    r"^\s*(?:[-*•]\s*|\d+[\.\)]\s*)?(?:(?:Verified|Candidate)\s+finding\s*)?\[#([A-Za-z0-9_.-]+)\]",
+    re.IGNORECASE,
+)
+
+
 def _split_clinical_sentences(text: str) -> List[str]:
+    return [s for s, _ in _split_clinical_sentences_with_inherited_ids(text)]
+
+
+def _split_clinical_sentences_with_inherited_ids(text: str) -> List[Tuple[str, Tuple[str, ...]]]:
     raw = str(text or "").strip()
     if not raw:
         return []
-    out: List[str] = []
+    out: List[Tuple[str, Tuple[str, ...]]] = []
     for line in raw.splitlines():
         ln = line.strip()
         if not ln:
             continue
-        parts = _SPLIT_BOUNDARY_RE.split(ln)
-        for p in parts:
-            pc = p.strip()
-            if pc:
-                out.append(pc)
+        parts = [p.strip() for p in _SPLIT_BOUNDARY_RE.split(ln) if p.strip()]
+        if not parts:
+            continue
+        m_lead = _LEAD_TAGGED_LINE_RE.match(ln)
+        lead_ids: Tuple[str, ...] = tuple(_EXPLICIT_ID_PATTERN.findall(parts[0])) if m_lead else ()
+        for i, pc in enumerate(parts):
+            explicit_here = tuple(_EXPLICIT_ID_PATTERN.findall(pc))
+            if explicit_here:
+                if m_lead:
+                    lead_ids = explicit_here
+                out.append((pc, ()))
+            elif i > 0 and lead_ids:
+                out.append((pc, lead_ids))
+            else:
+                out.append((pc, ()))
     return out
 
 
@@ -573,9 +593,23 @@ def _is_negative_or_normal_sentence(sent: str) -> bool:
     return False
 
 
+def _sent_has_region_hint(text: str) -> Optional[str]:
+    tl = text.lower()
+    if any(k in tl for k in ("lung", "pulmonary", "pleura", "breast", "axilla", "mediastin", "thorax", "chest", "heart", "pericard")):
+        return "thorax_breast_axilla"
+    if any(k in tl for k in ("liver", "hepatic", "biliary", "gallbladder", "spleen", "splen", "pancrea", "kidney", "renal", "adrenal", "abdom", "periton")):
+        return "abdomen"
+    if any(k in tl for k in ("bladder", "pelvi", "sacrum", "prostate", "uter", "spine", "bone", "sclerotic", "lytic")):
+        return "pelvis_bones"
+    if any(k in tl for k in ("intracranial", "brain", "head", "ich", "subdural", "epidural", "subarachnoid")):
+        return "head_ich"
+    return None
+
+
 def _match_sentence_to_evidence(
     sent: str,
     registry: Dict[str, Any],
+    inherited_ids: Sequence[str] = (),
 ) -> Tuple[List[EvidenceLink], bool, Optional[str]]:
     """
     Match a sentence to registry evidence links.
@@ -604,6 +638,22 @@ def _match_sentence_to_evidence(
                 return ([], True, f"unknown_finding_id_{fid}")
         return (valid_links, True, None)
 
+    # 1b. Propagate `[#finding_id]` across continuation sentences of the same verified bullet block
+    if inherited_ids and not _is_negative_or_normal_sentence(sent) and not _is_limitation_or_triage_sentence(sent):
+        inh_links: List[EvidenceLink] = []
+        has_missing = False
+        for fid in inherited_ids:
+            if fid in artifact_ids:
+                return ([], True, f"linked_finding_{fid}_marked_LIKELY_ARTIFACT")
+            if fid in evidence_by_id:
+                inh_links.append(evidence_by_id[fid])
+            else:
+                has_missing = True
+        if inh_links and not has_missing:
+            sent_reg_inh = _sent_has_region_hint(sent.lower())
+            if sent_reg_inh is None or any(lnk.region == sent_reg_inh for lnk in inh_links):
+                return (inh_links, True, None)
+
     # 2. Limitation / triage / normal-negative / verifier-error disclosures are never over-quarantined
     if "malformed verifier output" in sent.lower():
         return ([], False, None)
@@ -612,18 +662,6 @@ def _match_sentence_to_evidence(
     has_pos_claim = _contains_positive_pathology_claim(sent)
     if _is_negative_or_normal_sentence(sent):
         return ([], False, None)
-
-    def _sent_has_region_hint(text: str) -> Optional[str]:
-        tl = text.lower()
-        if any(k in tl for k in ("lung", "pulmonary", "pleura", "breast", "axilla", "mediastin", "thorax", "chest", "heart", "pericard")):
-            return "thorax_breast_axilla"
-        if any(k in tl for k in ("liver", "hepatic", "biliary", "gallbladder", "spleen", "splen", "pancrea", "kidney", "renal", "adrenal", "abdom", "periton")):
-            return "abdomen"
-        if any(k in tl for k in ("bladder", "pelvi", "sacrum", "prostate", "uter", "spine", "bone", "sclerotic", "lytic")):
-            return "pelvis_bones"
-        if any(k in tl for k in ("intracranial", "brain", "head", "ich", "subdural", "epidural", "subarachnoid")):
-            return "head_ich"
-        return None
 
     sent_lower = sent.lower()
     sent_region = _sent_has_region_hint(sent_lower)
@@ -695,10 +733,10 @@ def enforce_evidence_gate(
         sent_counter += 1
         return f"{prefix}_{sent_counter:03d}"
 
-    def _process_sentence(section: str, raw_sent: str) -> bool:
+    def _process_sentence(section: str, raw_sent: str, inherited_ids: Sequence[str] = ()) -> bool:
         """Return True if sentence stays in primary report; False if quarantined/dropped."""
         nonlocal dropped_count
-        links, _needs_ev, q_reason = _match_sentence_to_evidence(raw_sent, registry)
+        links, _needs_ev, q_reason = _match_sentence_to_evidence(raw_sent, registry, inherited_ids=inherited_ids)
         if q_reason is not None:
             violation_reasons.append(f"{section}: {q_reason}")
             if strict_mode:
@@ -730,8 +768,8 @@ def enforce_evidence_gate(
 
     # 1. Findings narrative
     kept_findings: List[str] = []
-    for sent in _split_clinical_sentences(str(gated.get("findings") or "")):
-        if _process_sentence("findings", sent):
+    for sent, inh_ids in _split_clinical_sentences_with_inherited_ids(str(gated.get("findings") or "")):
+        if _process_sentence("findings", sent, inherited_ids=inh_ids):
             kept_findings.append(sent)
     if not kept_findings:
         kept_findings.append(
@@ -746,8 +784,8 @@ def enforce_evidence_gate(
         for sys_key, sys_val in fbs.items():
             kept_sys = [
                 sent
-                for sent in _split_clinical_sentences(str(sys_val or ""))
-                if _process_sentence(f"findings_by_system.{sys_key}", sent)
+                for sent, inh_ids in _split_clinical_sentences_with_inherited_ids(str(sys_val or ""))
+                if _process_sentence(f"findings_by_system.{sys_key}", sent, inherited_ids=inh_ids)
             ]
             new_fbs[sys_key] = " ".join(kept_sys) if kept_sys else "No evidence-linked positive finding retained for this system."
         gated["findings_by_system"] = new_fbs

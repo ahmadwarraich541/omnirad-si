@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 
 
 AnatomicalRegion = Literal["thorax_breast_axilla", "abdomen", "pelvis_bones", "head_ich"]
-VerifierStatus = Literal["VERIFIED_FINDING", "LIKELY_ARTIFACT", "INDETERMINATE", "SKIPPED"]
+VerifierStatus = Literal["VERIFIED_FINDING", "LIKELY_ARTIFACT", "INDETERMINATE", "UNVERIFIED_CANDIDATE", "SKIPPED"]
 UnableReasonCode = Literal[
     "OUT_OF_FOV",
     "UNSEGMENTED_ANATOMY",
@@ -29,7 +29,7 @@ LongitudinalStatus = Literal["NEW", "RESOLVED", "STABLE", "ENLARGING", "REGRESSI
 FeedbackDecision = Literal["ACCEPT", "EDIT", "REJECT"]
 
 VALID_ANATOMICAL_REGIONS = frozenset({"thorax_breast_axilla", "abdomen", "pelvis_bones", "head_ich"})
-VALID_VERIFIER_STATUSES = frozenset({"VERIFIED_FINDING", "LIKELY_ARTIFACT", "INDETERMINATE", "SKIPPED"})
+VALID_VERIFIER_STATUSES = frozenset({"VERIFIED_FINDING", "LIKELY_ARTIFACT", "INDETERMINATE", "UNVERIFIED_CANDIDATE", "SKIPPED"})
 UNABLE_REASON_CODES = frozenset(
     {
         "OUT_OF_FOV",
@@ -670,6 +670,7 @@ class LongitudinalDeltaRecord:
     registration_method: str = "unavailable"
     deformable_registration_used: bool = False
     disclosure_note: str = ""
+    growth_criteria: str = "recist_1_1"
 
     def __post_init__(self) -> None:
         if self.status not in VALID_LONGITUDINAL_STATUSES:
@@ -709,4 +710,5 @@ class LongitudinalDeltaRecord:
             registration_method=str(payload.get("registration_method") or "unavailable"),
             deformable_registration_used=bool(payload.get("deformable_registration_used", False)),
             disclosure_note=str(payload.get("disclosure_note") or ""),
+            growth_criteria=str(payload.get("growth_criteria") or "recist_1_1"),
         )

@@ -84,9 +84,9 @@ def normalize_pathology_item(raw: Dict[str, Any]) -> Dict[str, Any]:
         tier = "INDETERMINATE_NEEDS_REVIEW"
     else:
         tier = tier_raw
-    ver_raw = str(p.get("verifier_status") or ("VERIFIED_FINDING" if tier == "VERIFIED_FINDING" else "INDETERMINATE")).strip().upper()
-    if ver_raw not in {"VERIFIED_FINDING", "LIKELY_ARTIFACT", "INDETERMINATE", "SKIPPED"}:
-        ver_raw = "INDETERMINATE"
+    ver_raw = str(p.get("verifier_status") or ("VERIFIED_FINDING" if tier == "VERIFIED_FINDING" else "UNVERIFIED_CANDIDATE")).strip().upper()
+    if ver_raw not in {"VERIFIED_FINDING", "LIKELY_ARTIFACT", "INDETERMINATE", "UNVERIFIED_CANDIDATE", "SKIPPED"}:
+        ver_raw = "UNVERIFIED_CANDIDATE"
     cal_raw = p.get("calibrated_confidence") if isinstance(p.get("calibrated_confidence"), dict) else None
     return {
         **p,
@@ -506,7 +506,10 @@ def build_verified_impression(
         fid = item.get("finding_id")
         fid_tag = f" [#{fid}]" if fid else ""
         tier = str(item.get("consensus_tier") or "INDETERMINATE_NEEDS_REVIEW")
-        is_verified = (ver_status == "VERIFIED_FINDING") or ("VERIFIED_FINDING" in tier) or ("HIGH_CONFIDENCE" in tier)
+        if ver_status in {"UNVERIFIED_CANDIDATE", "INDETERMINATE", "SKIPPED"}:
+            is_verified = False
+        else:
+            is_verified = (ver_status == "VERIFIED_FINDING") or ("VERIFIED_FINDING" in tier) or ("HIGH_CONFIDENCE" in tier)
         prefix = "Verified finding" if is_verified else "Candidate finding (verify on PACS)"
         metric_parts: List[str] = []
         if cnt_v is not None and int(cnt_v) > 1:

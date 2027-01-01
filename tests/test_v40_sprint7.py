@@ -284,7 +284,8 @@ class TestSprint7ResearchSandboxAndRelease(unittest.TestCase):
 
     def test_v410_release_stamp(self) -> None:
         src = (PROJECT_ROOT / "pipeline" / "run_end_to_end.py").read_text(encoding="utf-8")
-        self.assertIn('"pipeline_version": "4.1.0"', src)
+        self.assertIn('PIPELINE_VERSION = "4.1.1"', src)
+        self.assertIn('"pipeline_version": PIPELINE_VERSION', src)
 
 
 if __name__ == "__main__":

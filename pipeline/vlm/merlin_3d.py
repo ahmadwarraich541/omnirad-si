@@ -32,7 +32,7 @@ class Merlin3DModel(Base3DCTModel):
         model_id: str = "stanfordmimi/Merlin",
         min_probability_pct: float = 20.0,
         top_k: int = 10,
-        generate_report: bool = True,
+        generate_report: bool = False,
     ) -> None:
         super().__init__(model_id=model_id, device="cuda")
         self.min_probability_pct = float(min_probability_pct)

@@ -30,20 +30,63 @@ from pipeline.schemas import (
 )
 
 
+def _infer_3d_nz(vol: Any) -> Optional[int]:
+    if vol is None:
+        return None
+    shape = getattr(vol, "shape", None)
+    if shape is not None and len(shape) == 3:
+        return int(shape[2])
+    if isinstance(vol, (list, tuple)) and len(vol) > 0:
+        r0 = vol[0]
+        if isinstance(r0, (list, tuple)) and len(r0) > 0:
+            c0 = r0[0]
+            if isinstance(c0, (list, tuple)):
+                return len(c0)
+    return None
+
+
+def _clamp_and_assert_z(z_val: Optional[int], nz: Optional[int]) -> Optional[int]:
+    if z_val is None:
+        return None
+    zi = int(z_val)
+    if nz is not None and int(nz) > 0:
+        zi = max(0, min(int(nz) - 1, zi))
+        assert 0 <= zi < int(nz), f"Z index {zi} out of bounds [0, {int(nz) - 1}]"
+    return zi
+
+
+def _percentile_sorted(sorted_vals: Sequence[float], pct: float) -> float:
+    n = len(sorted_vals)
+    if n == 0:
+        return 0.0
+    if n == 1:
+        return float(sorted_vals[0])
+    pos = max(0.0, min(1.0, float(pct) / 100.0)) * (n - 1)
+    lo = int(math.floor(pos))
+    hi = min(n - 1, lo + 1)
+    frac = pos - lo
+    return float(sorted_vals[lo]) * (1.0 - frac) + float(sorted_vals[hi]) * frac
+
+
 def _screen_breast_focal_masses(
     volume_hu_coarse: Any,
     organ_label_map_coarse: Any,
     coarse_spacing_mm: Tuple[float, float, float],
     min_volume_cc: float = 0.25,
+    max_heuristic_breast_candidates_per_side: int = 2,
 ) -> List[Dict[str, Any]]:
     """
-    Zero-VRAM focal soft-tissue mass screen (`>= 15 HU` inside adipose breast parenchyma
-    IDs 19/20) to surface candidate breast masses for Sprint 3 regional VLM verification.
+    Zero-VRAM focal soft-tissue mass screen (`15..120 HU` inside segmented breast parenchyma
+    IDs 19/20) with sprawling normal fibroglandular parenchyma suppression and per-side cap
+    for Sprint 3 regional VLM verification.
     """
     if volume_hu_coarse is None or organ_label_map_coarse is None:
         return []
     dx, dy, dz = [float(s) for s in coarse_spacing_mm[:3]]
     vox_cc = (dx * dy * dz) / 1000.0
+    per_side_cap = max(0, int(max_heuristic_breast_candidates_per_side))
+    if per_side_cap == 0:
+        return []
     hits: List[Dict[str, Any]] = []
 
     try:
@@ -53,11 +96,15 @@ def _screen_breast_focal_masses(
         org = np.asarray(organ_label_map_coarse, dtype=np.int32)
         for bid, bname in ((19, "left breast"), (20, "right breast")):
             bmask = org == bid
-            if int(bmask.sum()) < 16:
+            breast_fg_count = int(bmask.sum())
+            if breast_fg_count < 16:
                 continue
+            breast_vol_cc = breast_fg_count * vox_cc
             cand = bmask & (vol >= 15.0) & (vol <= 120.0)
             if not cand.any():
                 continue
+            b_all_hu = vol[bmask]
+            side_hits: List[Dict[str, Any]] = []
             for comp in label_connected_components_3d(cand):
                 vol_cc = len(comp) * vox_cc
                 if vol_cc < min_volume_cc:
@@ -69,45 +116,77 @@ def _screen_breast_focal_masses(
                     [(max(xs) - min(xs) + 1) * dx, (max(ys) - min(ys) + 1) * dy, (max(zs) - min(zs) + 1) * dz],
                     reverse=True,
                 )
+                max_diam_mm = axes[0]
                 hu_vals = [float(vol[x, y, z]) for x, y, z in comp]
                 mean_hu = sum(hu_vals) / len(hu_vals)
                 std_hu = math.sqrt(sum((v - mean_hu) ** 2 for v in hu_vals) / len(hu_vals))
-                hits.append(
+                comp_mask = np.zeros_like(bmask, dtype=bool)
+                for cx, cy, cz in comp:
+                    comp_mask[cx, cy, cz] = True
+                bg_hu = vol[bmask & (~comp_mask)]
+                if bg_hu.size < 8:
+                    bg_hu = b_all_hu
+                local_median = float(np.median(bg_hu))
+                q25, q75 = np.percentile(bg_hu, [25.0, 75.0])
+                local_iqr = float(q75 - q25)
+                hu_elev_thresh = local_median + max(18.0, 1.5 * local_iqr)
+                breast_frac = vol_cc / max(breast_vol_cc, 1e-6)
+                elevated_focal_hu = mean_hu >= hu_elev_thresh
+                # Exclude diffuse/sprawling normal fibroglandular parenchyma
+                if (
+                    max_diam_mm > 65.0
+                    or vol_cc > 50.0
+                    or (breast_frac > 0.08 and not elevated_focal_hu)
+                    or (breast_vol_cc >= 5.0 and breast_frac > 0.75)
+                ):
+                    continue
+                side_hits.append(
                     {
                         "location": bname,
                         "bbox_coarse": (min(xs), max(xs), min(ys), max(ys), min(zs), max(zs)),
                         "centroid_coarse": (sum(xs) / len(comp), sum(ys) / len(comp), sum(zs) / len(comp)),
                         "peak_z_coarse": int(round(sum(zs) / len(comp))),
-                        "max_3d_diameter_mm": round(axes[0], 2),
+                        "max_3d_diameter_mm": round(max_diam_mm, 2),
                         "axis_dimensions_mm": tuple(round(a, 2) for a in axes),
                         "volume_cc": round(vol_cc, 4),
                         "mean_hu": round(mean_hu, 2),
                         "std_hu": round(std_hu, 2),
+                        "_hu_contrast": mean_hu - local_median,
                     }
                 )
+            side_hits.sort(key=lambda h: (-float(h["_hu_contrast"]), -float(h["volume_cc"])))
+            for h in side_hits[:per_side_cap]:
+                h.pop("_hu_contrast", None)
+                hits.append(h)
     except ImportError:
         nx = len(organ_label_map_coarse)
         ny = len(organ_label_map_coarse[0]) if nx else 0
         nz = len(organ_label_map_coarse[0][0]) if ny else 0
         for bid, bname in ((19, "left breast"), (20, "right breast")):
-            fg_cnt = 0
+            breast_voxels: List[Tuple[int, int, int, float]] = []
             cand_py = [[[0 for _ in range(nz)] for _ in range(ny)] for _ in range(nx)]
             any_hit = False
             for x in range(nx):
                 for y in range(ny):
                     for z in range(nz):
                         if int(organ_label_map_coarse[x][y][z]) == bid:
-                            fg_cnt += 1
                             v = float(volume_hu_coarse[x][y][z])
+                            breast_voxels.append((x, y, z, v))
                             if 15.0 <= v <= 120.0:
                                 cand_py[x][y][z] = 1
                                 any_hit = True
-            if fg_cnt < 16 or not any_hit:
+            breast_fg_count = len(breast_voxels)
+            if breast_fg_count < 16 or not any_hit:
                 continue
+            breast_vol_cc = breast_fg_count * vox_cc
+            all_fg_vals = sorted(t[3] for t in breast_voxels)
+
+            side_hits = []
             for comp in label_connected_components_3d(cand_py):
                 vol_cc = len(comp) * vox_cc
                 if vol_cc < min_volume_cc:
                     continue
+                comp_set = set(comp)
                 xs = [c[0] for c in comp]
                 ys = [c[1] for c in comp]
                 zs = [c[2] for c in comp]
@@ -115,22 +194,46 @@ def _screen_breast_focal_masses(
                     [(max(xs) - min(xs) + 1) * dx, (max(ys) - min(ys) + 1) * dy, (max(zs) - min(zs) + 1) * dz],
                     reverse=True,
                 )
+                max_diam_mm = axes[0]
                 hu_vals = [float(volume_hu_coarse[x][y][z]) for x, y, z in comp]
                 mean_hu = sum(hu_vals) / len(hu_vals)
                 std_hu = math.sqrt(sum((v - mean_hu) ** 2 for v in hu_vals) / len(hu_vals))
-                hits.append(
+                bg_vals = sorted(v for x, y, z, v in breast_voxels if (x, y, z) not in comp_set)
+                if len(bg_vals) < 8:
+                    bg_vals = all_fg_vals
+                local_median = _percentile_sorted(bg_vals, 50.0)
+                q25 = _percentile_sorted(bg_vals, 25.0)
+                q75 = _percentile_sorted(bg_vals, 75.0)
+                local_iqr = q75 - q25
+                hu_elev_thresh = local_median + max(18.0, 1.5 * local_iqr)
+                breast_frac = vol_cc / max(breast_vol_cc, 1e-6)
+                elevated_focal_hu = mean_hu >= hu_elev_thresh
+                # Exclude diffuse/sprawling normal fibroglandular parenchyma
+                if (
+                    max_diam_mm > 65.0
+                    or vol_cc > 50.0
+                    or (breast_frac > 0.08 and not elevated_focal_hu)
+                    or (breast_vol_cc >= 5.0 and breast_frac > 0.75)
+                ):
+                    continue
+                side_hits.append(
                     {
                         "location": bname,
                         "bbox_coarse": (min(xs), max(xs), min(ys), max(ys), min(zs), max(zs)),
                         "centroid_coarse": (sum(xs) / len(comp), sum(ys) / len(comp), sum(zs) / len(comp)),
                         "peak_z_coarse": int(round(sum(zs) / len(comp))),
-                        "max_3d_diameter_mm": round(axes[0], 2),
+                        "max_3d_diameter_mm": round(max_diam_mm, 2),
                         "axis_dimensions_mm": tuple(round(a, 2) for a in axes),
                         "volume_cc": round(vol_cc, 4),
                         "mean_hu": round(mean_hu, 2),
                         "std_hu": round(std_hu, 2),
+                        "_hu_contrast": mean_hu - local_median,
                     }
                 )
+            side_hits.sort(key=lambda h: (-float(h["_hu_contrast"]), -float(h["volume_cc"])))
+            for h in side_hits[:per_side_cap]:
+                h.pop("_hu_contrast", None)
+                hits.append(h)
     return hits
 
 
@@ -160,6 +263,12 @@ class DeterministicHUCandidateDetector(Base3DDetector):
         coarse_hu = ctx.get("volume_hu_coarse")
         coarse_spacing = tuple(float(s) for s in (ctx.get("coarse_spacing_mm") or (2.0, 2.0, 2.0)))[:3]
 
+        coarse_nz: Optional[int] = (
+            int(coarse_shape_xyz[2])
+            if coarse_shape_xyz is not None and len(coarse_shape_xyz) == 3
+            else (_infer_3d_nz(coarse_hu) or _infer_3d_nz(organ_label_map_coarse))
+        )
+
         def _proj_bbox_and_cent(
             bbox_c: Optional[Sequence[int]],
             cent_c: Optional[Sequence[float]],
@@ -171,12 +280,24 @@ class DeterministicHUCandidateDetector(Base3DDetector):
                 if bbox_c is not None and len(bbox_c) == 6
                 else None
             )
-            c_nat = (
-                tuple(round(v, 2) for v in coarse_to_native_voxel(cent_c, coarse_affine, native_ref.affine_4x4))
-                if cent_c is not None and len(cent_c) >= 3
-                else None
-            )
-            pz_nat = int(round(c_nat[2])) if c_nat is not None else None
+            c_nat: Optional[Tuple[float, float, float]] = None
+            if cent_c is not None and len(cent_c) >= 3:
+                raw_cn = coarse_to_native_voxel(cent_c, coarse_affine, native_ref.affine_4x4)
+                clamped_cn = []
+                for d in range(3):
+                    dim_len = int(native_ref.shape_xyz[d])
+                    v = float(raw_cn[d])
+                    if dim_len > 0:
+                        v = max(0.0, min(float(dim_len - 1), v))
+                    clamped_cn.append(round(v, 2))
+                c_nat = (clamped_cn[0], clamped_cn[1], clamped_cn[2])
+            native_nz = int(native_ref.shape_xyz[2])
+            if c_nat is not None:
+                pz_nat = _clamp_and_assert_z(int(round(c_nat[2])), native_nz)
+            elif b_nat is not None:
+                pz_nat = _clamp_and_assert_z((b_nat[4] + b_nat[5]) // 2, native_nz)
+            else:
+                pz_nat = None
             return b_nat, c_nat, pz_nat
 
         candidates: List[CandidateFinding] = []
@@ -199,11 +320,14 @@ class DeterministicHUCandidateDetector(Base3DDetector):
             bb_c = tuple(int(v) for v in hm["bbox_xyz"]) if hm.get("bbox_xyz") and len(hm["bbox_xyz"]) == 6 else None
             ce_c = tuple(float(v) for v in hm["centroid_voxel"]) if hm.get("centroid_voxel") else None
             bb_n, ce_n, pz_n = _proj_bbox_and_cent(bb_c, ce_c)
-            pz_c = int(hm["slice_index"]) if hm.get("slice_index") is not None else None
+            raw_pz_c = int(hm["slice_index"]) if hm.get("slice_index") is not None else (
+                (bb_c[4] + bb_c[5]) // 2 if bb_c is not None else None
+            )
+            pz_c = _clamp_and_assert_z(raw_pz_c, coarse_nz)
             ax_d = tuple(float(v) for v in hm["axis_dimensions_mm"][:3]) if hm.get("axis_dimensions_mm") else None
             candidates.append(
                 CandidateFinding(
-                    finding_id=make_finding_id(reg, "focal hepatic mass", pz_n if pz_n is not None else pz_c, idx),
+                    finding_id=make_finding_id(reg, "focal hepatic mass", pz_c, idx),
                     region=reg,
                     series_uid=series_uid,
                     source_detector="det_hu_hepatic_mass",
@@ -232,7 +356,7 @@ class DeterministicHUCandidateDetector(Base3DDetector):
             loc = str(cy.get("subregion") or cy.get("organ") or "abdomen")
             ftype = str(cy.get("finding_name") or "simple cyst")
             reg = classify_anatomical_region(loc, ftype)
-            pz_c = int(cy["slice_index"]) if cy.get("slice_index") is not None else None
+            pz_c = _clamp_and_assert_z(int(cy["slice_index"]) if cy.get("slice_index") is not None else None, coarse_nz)
             candidates.append(
                 CandidateFinding(
                     finding_id=make_finding_id(reg, ftype, pz_c, idx),
@@ -258,7 +382,7 @@ class DeterministicHUCandidateDetector(Base3DDetector):
             loc = str(cf.get("subregion") or cf.get("organ") or "abdomen")
             ftype = str(cf.get("finding_name") or "calcification")
             reg = classify_anatomical_region(loc, ftype)
-            pz_c = int(cf["slice_index"]) if cf.get("slice_index") is not None else None
+            pz_c = _clamp_and_assert_z(int(cf["slice_index"]) if cf.get("slice_index") is not None else None, coarse_nz)
             candidates.append(
                 CandidateFinding(
                     finding_id=make_finding_id(reg, ftype, pz_c, idx),
@@ -280,7 +404,7 @@ class DeterministicHUCandidateDetector(Base3DDetector):
                 continue
             loc = str(ch.get("organ") or "lung").replace("_", " ")
             ftype = str(ch.get("flag_type") or "pulmonary_opacity").lower().replace("_", " ")
-            pz_c = int(ch["slice_index"]) if ch.get("slice_index") is not None else None
+            pz_c = _clamp_and_assert_z(int(ch["slice_index"]) if ch.get("slice_index") is not None else None, coarse_nz)
             candidates.append(
                 CandidateFinding(
                     finding_id=make_finding_id("thorax_breast_axilla", ftype, pz_c, idx),
@@ -303,7 +427,7 @@ class DeterministicHUCandidateDetector(Base3DDetector):
             if not isinstance(bf, dict):
                 continue
             loc = str(bf.get("organ") or "spine").replace("_", " ")
-            pz_c = int(bf["slice_index"]) if bf.get("slice_index") is not None else None
+            pz_c = _clamp_and_assert_z(int(bf["slice_index"]) if bf.get("slice_index") is not None else None, coarse_nz)
             candidates.append(
                 CandidateFinding(
                     finding_id=make_finding_id("pelvis_bones", "bone sclerotic focus", pz_c, idx),
@@ -344,9 +468,10 @@ class DeterministicHUCandidateDetector(Base3DDetector):
                 _screen_breast_focal_masses(coarse_hu, organ_label_map_coarse, coarse_spacing), start=1  # type: ignore[arg-type]
             ):
                 bb_n, ce_n, pz_n = _proj_bbox_and_cent(bh["bbox_coarse"], bh["centroid_coarse"])
+                pz_c = _clamp_and_assert_z(bh["peak_z_coarse"], coarse_nz)
                 candidates.append(
                     CandidateFinding(
-                        finding_id=make_finding_id("thorax_breast_axilla", "breast mass", pz_n or bh["peak_z_coarse"], idx),
+                        finding_id=make_finding_id("thorax_breast_axilla", "breast mass", pz_c, idx),
                         region="thorax_breast_axilla",
                         series_uid=series_uid,
                         source_detector="det_hu_breast_mass",
@@ -356,7 +481,7 @@ class DeterministicHUCandidateDetector(Base3DDetector):
                         bbox_xyz_native=bb_n,
                         centroid_xyz_native=ce_n,
                         peak_z_native=pz_n,
-                        peak_z_coarse=bh["peak_z_coarse"],
+                        peak_z_coarse=pz_c,
                         max_3d_diameter_mm=bh["max_3d_diameter_mm"],
                         axis_dimensions_mm=bh["axis_dimensions_mm"],
                         volume_cc=bh["volume_cc"],
@@ -386,6 +511,22 @@ class DeterministicHUCandidateDetector(Base3DDetector):
                     detail="Non-contrast CT reduces sensitivity for isodense/hypovascular solid hepatic/renal lesions.",
                     affected_findings=("focal hepatic mass", "renal mass", "vascular thrombosis"),
                     mitigation_note="Consider multiphasic contrast-enhanced CT if clinically indicated and eGFR permits.",
+                )
+            )
+
+        # 9. Ingest Stage 3/4 pathology findings (e.g., lung consolidation/nodule) into unified candidates
+        s4_in = ctx.get("stage4_findings") or ()
+        s3_in = ctx.get("stage3_verified_lesions") or ()
+        if s4_in or s3_in:
+            candidates.extend(
+                convert_stage_pathology_to_candidates(
+                    stage4_findings=s4_in,
+                    pathology_findings=s3_in,
+                    existing_candidates=candidates,
+                    series_uid=series_uid,
+                    native_ref=native_ref,
+                    coarse_affine=coarse_affine,
+                    coarse_shape_xyz=coarse_shape_xyz or ((0, 0, coarse_nz) if coarse_nz else None),
                 )
             )
 
@@ -469,6 +610,143 @@ def _bboxes_overlap_3d(a: Optional[Sequence[int]], b: Optional[Sequence[int]]) -
     )
 
 
+def convert_stage_pathology_to_candidates(
+    stage4_findings: Sequence[Dict[str, Any]] = (),
+    pathology_findings: Sequence[Dict[str, Any]] = (),
+    existing_candidates: Sequence[Any] = (),
+    series_uid: str = "primary",
+    native_ref: Optional[NativeVolumeRef] = None,
+    coarse_affine: Optional[Sequence[Sequence[float]]] = None,
+    coarse_shape_xyz: Optional[Sequence[int]] = None,
+    z_tolerance: int = 6,
+) -> List[CandidateFinding]:
+    """
+    Convert Stage 3/4 pathology findings (e.g., pulmonary nodules, consolidations) into unified
+    `CandidateFinding` records so MedGemma 2 regional verification inspects them before reporting.
+    """
+    coarse_nz = int(coarse_shape_xyz[2]) if (coarse_shape_xyz is not None and len(coarse_shape_xyz) == 3 and int(coarse_shape_xyz[2]) > 0) else None
+    native_nz = int(native_ref.shape_xyz[2]) if native_ref is not None else None
+    det_conf = CalibratedConfidence(
+        raw_score=None,
+        calibrated_probability=None,
+        calibration_method="deterministic_stage3_4_rule",
+        calibration_artifact_id="hu_rules_v4_init",
+        calibration_sample_n=0,
+        status="DETERMINISTIC_RULE",
+    )
+
+    seen_meta: List[Dict[str, Any]] = []
+    for c in existing_candidates or ():
+        cd = c.to_dict() if hasattr(c, "to_dict") else (dict(c) if isinstance(c, dict) else {})
+        if not cd:
+            continue
+        loc = str(cd.get("anatomical_location") or "")
+        ft = str(cd.get("finding_type") or cd.get("finding_name") or "")
+        reg = str(cd.get("region") or classify_anatomical_region(loc, ft))
+        pz = cd.get("peak_z_coarse") if cd.get("peak_z_coarse") is not None else cd.get("slice_index")
+        seen_meta.append(
+            {
+                "org": _canonical_organ_bucket(f"{loc} {ft}"),
+                "fam": _canonical_finding_family(ft),
+                "region": reg,
+                "z": int(pz) if pz is not None else None,
+                "bbox": cd.get("bbox_xyz_coarse"),
+            }
+        )
+
+    out: List[CandidateFinding] = []
+    for seq in (stage4_findings or (), pathology_findings or ()):
+        for idx, item in enumerate(seq, start=1):
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("verifier_status") or "").strip().upper() == "LIKELY_ARTIFACT":
+                continue
+            fname = str(item.get("finding_name") or item.get("prompt") or item.get("finding") or "finding").strip()
+            loc = str(item.get("subregion_location") or item.get("anatomical_location") or item.get("subregion") or "").strip()
+            reg = classify_anatomical_region(loc, fname)
+            org_b = _canonical_organ_bucket(f"{loc} {fname}")
+            fam_b = _canonical_finding_family(fname)
+            largest = item.get("largest_lesion") if isinstance(item.get("largest_lesion"), dict) else {}
+            bb_raw = largest.get("bbox_xyz") if largest.get("bbox_xyz") else item.get("bbox_xyz")
+            bb_c = tuple(int(v) for v in bb_raw[:6]) if isinstance(bb_raw, (list, tuple)) and len(bb_raw) >= 6 else None
+            raw_z = item.get("slice_index")
+            if raw_z is None and largest.get("slice_index") is not None:
+                raw_z = largest.get("slice_index")
+            if raw_z is None and bb_c is not None:
+                raw_z = (bb_c[4] + bb_c[5]) // 2
+            pz_c = _clamp_and_assert_z(int(raw_z) if raw_z is not None else None, coarse_nz)
+
+            is_dup = False
+            for s in seen_meta:
+                if s["org"] != org_b or s["fam"] != fam_b or s["region"] != reg:
+                    continue
+                if _bboxes_overlap_3d(s.get("bbox"), bb_c):
+                    is_dup = True
+                    break
+                if pz_c is not None and s.get("z") is not None and abs(int(pz_c) - int(s["z"])) <= int(z_tolerance):
+                    is_dup = True
+                    break
+                if pz_c is None and s.get("z") is None:
+                    is_dup = True
+                    break
+            if is_dup:
+                continue
+
+            bb_n: Optional[Tuple[int, int, int, int, int, int]] = None
+            ce_n: Optional[Tuple[float, float, float]] = None
+            pz_n: Optional[int] = None
+            if bb_c is not None and native_ref is not None and coarse_affine is not None:
+                bb_n = coarse_to_native_bbox(bb_c, coarse_affine, native_ref.affine_4x4, native_ref.shape_xyz)
+                ce_c = ((bb_c[0] + bb_c[1]) / 2.0, (bb_c[2] + bb_c[3]) / 2.0, float(pz_c if pz_c is not None else (bb_c[4] + bb_c[5]) / 2.0))
+                raw_cn = coarse_to_native_voxel(ce_c, coarse_affine, native_ref.affine_4x4)
+                clamped_cn = []
+                for d in range(3):
+                    dim_len = int(native_ref.shape_xyz[d])
+                    v = float(raw_cn[d])
+                    if dim_len > 0:
+                        v = max(0.0, min(float(dim_len - 1), v))
+                    clamped_cn.append(round(v, 2))
+                ce_n = (clamped_cn[0], clamped_cn[1], clamped_cn[2])
+                pz_n = _clamp_and_assert_z(int(round(ce_n[2])), native_nz)
+
+            diam = item.get("largest_diameter_mm") if item.get("largest_diameter_mm") is not None else (
+                item.get("max_3d_diameter_mm") if item.get("max_3d_diameter_mm") is not None else largest.get("max_3d_diameter_mm")
+            )
+            vol = item.get("total_volume_cc") if item.get("total_volume_cc") is not None else (
+                item.get("volume_cc") if item.get("volume_cc") is not None else largest.get("volume_cc")
+            )
+            hu = item.get("mean_hu") if item.get("mean_hu") is not None else largest.get("mean_hu")
+            ax_raw = item.get("axis_dimensions_mm") or largest.get("axis_dimensions_mm")
+            ax_d = tuple(float(v) for v in ax_raw[:3]) if isinstance(ax_raw, (list, tuple)) and len(ax_raw) >= 3 else None
+            fid = make_finding_id(reg, fname, pz_c, len(out) + 1)
+            out.append(
+                CandidateFinding(
+                    finding_id=fid,
+                    region=reg,  # type: ignore[arg-type]
+                    series_uid=series_uid,
+                    source_detector="stage3_4_pathology_detector",
+                    finding_type=fname,
+                    anatomical_location=loc or reg,
+                    bbox_xyz_coarse=bb_c,
+                    bbox_xyz_native=bb_n,
+                    centroid_xyz_native=ce_n,
+                    peak_z_native=pz_n,
+                    peak_z_coarse=pz_c,
+                    max_3d_diameter_mm=float(diam) if diam is not None else None,
+                    axis_dimensions_mm=ax_d,  # type: ignore[arg-type]
+                    volume_cc=float(vol) if vol is not None else None,
+                    mean_hu=float(hu) if hu is not None else None,
+                    calibrated_confidence=det_conf,
+                    metadata={
+                        "source_stage_finding_id": str(item.get("finding_id") or ""),
+                        "lesion_category": str(item.get("lesion_category") or ""),
+                    },
+                )
+            )
+            seen_meta.append({"org": org_b, "fam": fam_b, "region": reg, "z": pz_c, "bbox": bb_c})
+    return out
+
+
 def deduplicate_canonical_findings(
     candidates: Sequence[Any] = (),
     stage4_findings: Sequence[Dict[str, Any]] = (),
@@ -506,7 +784,7 @@ def deduplicate_canonical_findings(
                 "max_3d_diameter_mm": cd.get("max_3d_diameter_mm"),
                 "mean_hu": cd.get("mean_hu"),
                 "supporting_models": [src_det],
-                "verifier_status": str(ver.get("verifier_status") or cd.get("verifier_status") or "INDETERMINATE").upper(),
+                "verifier_status": str(ver.get("verifier_status") or cd.get("verifier_status") or "UNVERIFIED_CANDIDATE").upper(),
                 "calibrated_confidence": cd.get("calibrated_confidence"),
                 "source_raw": cd,
             }
@@ -523,9 +801,13 @@ def deduplicate_canonical_findings(
             mods = item.get("supporting_models")
             mod_list = [str(m) for m in mods] if isinstance(mods, list) and mods else [str(item.get("source_model") or "deterministic_hu_detector")]
             vs = str(ver.get("verifier_status") or item.get("verifier_status") or "").upper()
-            if vs not in {"VERIFIED_FINDING", "LIKELY_ARTIFACT", "INDETERMINATE", "SKIPPED"}:
-                ct = str(item.get("consensus_tier") or "").upper()
-                vs = "VERIFIED_FINDING" if ct in {"VERIFIED_FINDING", "HIGH_CONFIDENCE_MULTI_MODEL"} else "INDETERMINATE"
+            if vs not in {"VERIFIED_FINDING", "LIKELY_ARTIFACT", "INDETERMINATE", "UNVERIFIED_CANDIDATE", "SKIPPED"}:
+                has_vlm_corrob = any(any(v in m for v in ("MedGemma 2", "Pillar0-HeadCT")) for m in mod_list)
+                vs = "VERIFIED_FINDING" if has_vlm_corrob else "UNVERIFIED_CANDIDATE"
+            elif vs == "VERIFIED_FINDING" and not ver:
+                has_vlm_corrob = any(any(v in m for v in ("MedGemma 2", "Pillar0-HeadCT")) for m in mod_list)
+                if not has_vlm_corrob:
+                    vs = "UNVERIFIED_CANDIDATE"
             raw_records.append(
                 {
                     "_priority": src_prio,
@@ -550,7 +832,7 @@ def deduplicate_canonical_findings(
     id_alias_map: Dict[str, str] = {}
 
     def _ver_rank(status: str) -> int:
-        return {"LIKELY_ARTIFACT": 3, "VERIFIED_FINDING": 2, "INDETERMINATE": 1, "SKIPPED": 0}.get(status, 0)
+        return {"LIKELY_ARTIFACT": 4, "VERIFIED_FINDING": 3, "INDETERMINATE": 2, "SKIPPED": 1, "UNVERIFIED_CANDIDATE": 0}.get(status, 0)
 
     for idx, rec in enumerate(raw_records, start=1):
         org_b = _canonical_organ_bucket(f"{rec['anatomical_location']} {rec['finding_name']}")

@@ -1133,6 +1133,7 @@ class MedGemma2VLM(Base3DCTModel):
             reg_ctx_pkg = dict(pkg.get("regional_context") or {})
             pass_budget = int(pkg.get("max_slices_per_pass") or max_pass_slices)
             slices_used = 0
+            max_single_pass_slices = 0
             reg_verified = 0
             reg_artifact = 0
             reg_indet = 0
@@ -1141,39 +1142,34 @@ class MedGemma2VLM(Base3DCTModel):
             for cand in selected_cands:
                 slab = dict(cand_slabs.get(cand.finding_id) or {})
                 slab_pairs = list(slab.get("rgb_pil_pairs") or [])
-                if slices_used + len(slab_pairs) > pass_budget and slices_used > 0:
-                    ver_obj = CandidateVerificationResult(
-                        finding_id=cand.finding_id,
-                        verifier_model_id=self.active_source,
-                        verifier_status="SKIPPED",
-                        artifact_subtype=None,
-                        clinical_description=(
-                            f"Skipped beyond regional slice ceiling ({pass_budget} slices); "
-                            "deterministic detector metrics preserved."
-                        ),
-                        slice_indices_inspected=(),
-                        tokens_per_slice=self.max_soft_tokens,
-                    )
-                    reg_skipped += 1
+                if len(slab_pairs) > pass_budget:
+                    slab = {
+                        **slab,
+                        "rgb_pil_pairs": slab_pairs[:pass_budget],
+                        "slice_indices": list(slab.get("slice_indices") or [])[:pass_budget],
+                    }
+                    slab_pairs = list(slab["rgb_pil_pairs"])
+                reg_anat_ctx = dict(anatomical_context or {})
+                reg_anat_ctx["active_region"] = reg_key
+                ver_obj = self.verify_candidate(
+                    candidate=cand,
+                    slab_package=slab,
+                    clinical_indication=clinical_indication,
+                    anatomical_context=reg_anat_ctx,
+                    generate_fn=generate_fn,
+                )
+                pass_n = len(slab_pairs)
+                slices_used += pass_n
+                if pass_n > max_single_pass_slices:
+                    max_single_pass_slices = pass_n
+                if ver_obj.verifier_status == "VERIFIED_FINDING":
+                    reg_verified += 1
+                elif ver_obj.verifier_status == "LIKELY_ARTIFACT":
+                    reg_artifact += 1
+                elif ver_obj.verifier_status == "INDETERMINATE":
+                    reg_indet += 1
                 else:
-                    reg_anat_ctx = dict(anatomical_context or {})
-                    reg_anat_ctx["active_region"] = reg_key
-                    ver_obj = self.verify_candidate(
-                        candidate=cand,
-                        slab_package=slab,
-                        clinical_indication=clinical_indication,
-                        anatomical_context=reg_anat_ctx,
-                        generate_fn=generate_fn,
-                    )
-                    slices_used += len(slab_pairs)
-                    if ver_obj.verifier_status == "VERIFIED_FINDING":
-                        reg_verified += 1
-                    elif ver_obj.verifier_status == "LIKELY_ARTIFACT":
-                        reg_artifact += 1
-                    elif ver_obj.verifier_status == "INDETERMINATE":
-                        reg_indet += 1
-                    else:
-                        reg_skipped += 1
+                    reg_skipped += 1
 
                 vd = ver_obj.to_dict()
                 all_verifications.append(vd)
@@ -1205,9 +1201,11 @@ class MedGemma2VLM(Base3DCTModel):
             fallback_triggered = bool(reg_uta or len(selected_cands) == 0)
             fallback_summary: Optional[str] = None
             if fallback_triggered and ctx_pairs:
-                rem_budget = max(1, pass_budget - slices_used) if slices_used < pass_budget else min(len(ctx_pairs), 4)
-                use_pairs = ctx_pairs[:rem_budget]
-                use_zs = ctx_zs[:rem_budget]
+                # Independent sequential forward pass: bound strictly by `pass_budget`, never starved by prior calls
+                use_pairs = ctx_pairs[:pass_budget]
+                use_zs = ctx_zs[:pass_budget]
+                if len(use_pairs) > max_single_pass_slices:
+                    max_single_pass_slices = len(use_pairs)
                 reason_codes = [str(u.get("reason_code") or "UNKNOWN") for u in reg_uta]
                 fb_prompt = (
                     f"REGIONAL FALLBACK REVIEW — Region: {reg_key}. "
@@ -1249,6 +1247,7 @@ class MedGemma2VLM(Base3DCTModel):
                 "indeterminate_count": reg_indet,
                 "skipped_count": reg_skipped,
                 "slices_used": slices_used,
+                "max_single_pass_slices": max_single_pass_slices,
                 "pass_slice_ceiling": pass_budget,
                 "fallback_review_executed": bool(fallback_summary is not None),
             }
@@ -1329,6 +1328,7 @@ VALID_ARTIFACT_SUBTYPES = frozenset(
         "pelvic_bladder_overlap",
         "beam_hardening_or_motion",
         "calcified_granuloma_or_benign_focus",
+        "verifier_negation_override",
         "other_artifact",
     }
 )
@@ -1387,6 +1387,9 @@ def build_candidate_verifier_prompt(candidate: CandidateFinding, clinical_indica
         f"IMMUTABLE_METRICS: diameter={diam_str}, volume={vol_str}, mean_hu={hu_str}.\n"
         "Output ONLY a single compact raw JSON object. NO markdown fences, NO prose before or after JSON. "
         "Keep clinical_description under 35 words.\n"
+        "CRITICAL POLARITY RULE: If the candidate is NOT clearly visible, if the anatomy appears normal or "
+        "unremarkable, or if the region represents normal breast parenchyma / fibroglandular tissue / bone / vessel, "
+        'you MUST set "verifier_status" to "LIKELY_ARTIFACT" (never "VERIFIED_FINDING").\n'
         '{"verifier_status": "VERIFIED_FINDING" | "LIKELY_ARTIFACT" | "INDETERMINATE", '
         '"artifact_subtype": null | "pulmonary_vessel" | "excreted_renal_contrast" | "partial_volume" | '
         '"fibroglandular_parenchyma" | "vascular_enhancement" | "pelvic_bladder_overlap" | '
@@ -1528,6 +1531,120 @@ def _extract_json_or_kv_fallback(text: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+_NORMAL_BREAST_TISSUE_PHRASES = (
+    "consistent with breast tissue",
+    "normal breast tissue",
+    "normal breast parenchyma",
+    "normal fibroglandular",
+    "benign fibroglandular",
+    "fibroglandular breast tissue",
+    "fibroglandular parenchyma",
+)
+
+_POSITIVE_LESION_CONTRAST_PHRASES = (
+    "distinct from",
+    "suspicious mass",
+    "spiculated mass",
+    "discrete mass",
+    "focal mass",
+)
+
+_VERIFIER_NEGATION_PHRASES = (
+    "no sclerotic",
+    "no lytic",
+    "no focal",
+    "no discrete",
+    "no lesion",
+    "no mass",
+    "no nodule",
+    "no consolidation",
+    "no cyst",
+    "no calcification",
+    "no calculus",
+    "no abnormality",
+    "not identified",
+    "none identified",
+    "is not seen",
+    "are not seen",
+)
+
+_VERIFIER_UNREMARKABLE_PHRASES = (
+    "appear unremarkable",
+    "appears unremarkable",
+    "is unremarkable",
+    "are unremarkable",
+    "within normal limits",
+    "consistent with normal",
+    "normal pelvic bones",
+    "normal bone",
+    "normal lung",
+)
+
+_POSITIVE_CLAUSE_AFFIRM_RE = re.compile(
+    r"\b(?:discrete|focal|spiculated|verified|confirmed|hypodense\s+mass|solid\s+nodule|"
+    r"pulmonary\s+nodule|hepatic\s+mass|enhancing\s+lesion|suspicious\s+mass|cyst|calcification|calculus)\b",
+    re.IGNORECASE,
+)
+
+
+def enforce_verifier_polarity_consistency(
+    verdict: str,
+    artifact_subtype: Optional[str],
+    clinical_description: str,
+    candidate: Optional[CandidateFinding] = None,
+) -> Tuple[str, Optional[str]]:
+    """
+    Deterministic polarity consistency guard overriding contradictory `VERIFIED_FINDING`
+    verdicts to `LIKELY_ARTIFACT` when the verifier's own description states the region
+    is normal, unremarkable, normal breast parenchyma, or explicitly absent.
+    """
+    if str(verdict or "").upper() != "VERIFIED_FINDING":
+        return verdict, artifact_subtype
+
+    desc = str(clinical_description or "").strip().lower()
+    if not desc:
+        return verdict, artifact_subtype
+
+    # Case A: Normal breast / fibroglandular tissue described as VERIFIED_FINDING
+    if any(p in desc for p in _NORMAL_BREAST_TISSUE_PHRASES) and not any(
+        p in desc for p in _POSITIVE_LESION_CONTRAST_PHRASES
+    ):
+        return "LIKELY_ARTIFACT", "fibroglandular_parenchyma"
+
+    # Case B: Negation or unremarkable anatomy without any positive non-negated lesion clause
+    clauses = [c.strip() for c in re.split(r"[.;]+", desc) if c.strip()]
+    has_neg_or_normal = any(
+        any(p in cl for p in _VERIFIER_NEGATION_PHRASES)
+        or any(p in cl for p in _VERIFIER_UNREMARKABLE_PHRASES)
+        for cl in clauses
+    )
+    if not has_neg_or_normal:
+        return verdict, artifact_subtype
+
+    has_positive_clause = False
+    for cl in clauses:
+        cl_is_neg = any(p in cl for p in _VERIFIER_NEGATION_PHRASES) or any(
+            p in cl for p in _VERIFIER_UNREMARKABLE_PHRASES
+        )
+        if cl_is_neg:
+            continue
+        if re.search(r"\b(?:no|not|without|negative for|absence of)\b", cl):
+            continue
+        if _POSITIVE_CLAUSE_AFFIRM_RE.search(cl):
+            has_positive_clause = True
+            break
+
+    if not has_positive_clause:
+        subtype = (
+            "fibroglandular_parenchyma"
+            if ("breast" in desc or "fibroglandular" in desc)
+            else "verifier_negation_override"
+        )
+        return "LIKELY_ARTIFACT", subtype
+
+    return verdict, artifact_subtype
+
+
 def parse_candidate_verification_output(
     raw_text: str,
     candidate: CandidateFinding,
@@ -1611,6 +1728,13 @@ def parse_candidate_verification_output(
     desc = desc.replace("**", "").strip()
     if not desc:
         desc = f"{verdict.replace('_', ' ').title()} for {candidate.finding_type} in {candidate.anatomical_location}."
+
+    verdict, artifact_subtype = enforce_verifier_polarity_consistency(
+        verdict=verdict,
+        artifact_subtype=artifact_subtype,
+        clinical_description=desc,
+        candidate=candidate,
+    )
 
     raw_score_val: Optional[float] = None
     for sk in ("verifier_raw_score", "confidence", "score"):

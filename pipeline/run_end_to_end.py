@@ -225,14 +225,19 @@ def release_memory(stage_name: str) -> Dict[str, Any]:
     }
 
 
+PIPELINE_VERSION = "4.1.1"
+
+
 def compute_abdomen_triage_priority(
     stage4_payload: Optional[Dict[str, Any]],
     organ_panel: Optional[Dict[str, Any]] = None,
+    module: str = "abdomen",
 ) -> str:
     """
-    Escalate abdomen triage priority from `ROUTINE_ABDOMEN_REVIEW` to
-    `PRIORITY_FOCAL_HEPATIC_MASS_REVIEW` whenever any solid/hypovascular/hypervascular
-    hepatic mass >= 10.0 mm is detected in Stage 4 or `hepatic_mass_findings`.
+    Escalate abdomen/CAP triage priority to `PRIORITY_FOCAL_HEPATIC_MASS_REVIEW` whenever
+    any solid/hypovascular/hypervascular hepatic mass >= 10.0 mm is detected in Stage 4 or
+    `hepatic_mass_findings`. Otherwise returns `ROUTINE_CAP_REVIEW` for `cap` and
+    `ROUTINE_ABDOMEN_REVIEW` for `abdomen`.
     """
     hepatic_cats = {"focal_hepatic_mass_or_lesion", "solid_hypodense_mass", "hypervascular_mass"}
     if isinstance(stage4_payload, dict):
@@ -252,7 +257,7 @@ def compute_abdomen_triage_priority(
             if isinstance(hm, dict) and hm.get("max_3d_diameter_mm") is not None and float(hm["max_3d_diameter_mm"]) >= 10.0:
                 return "PRIORITY_FOCAL_HEPATIC_MASS_REVIEW"
 
-    return "ROUTINE_ABDOMEN_REVIEW"
+    return "ROUTINE_CAP_REVIEW" if str(module or "").strip().lower() == "cap" else "ROUTINE_ABDOMEN_REVIEW"
 
 
 def _gpu_vram_snapshot(stage_label: str) -> Dict[str, Any]:
@@ -375,6 +380,7 @@ def run_end_to_end_pipeline(
     enable_orchestrator: bool = False,
     orchestrator_model: str = ORCHESTRATOR_MODEL_E4B,
     dictation_audio: Optional[str | Path] = None,
+    enable_merlin_report_gen: bool = False,
 ) -> Dict[str, Path]:
     """Execute the OmniRad SI v4.0 / v3.1 3D CT Co-Pilot pipeline with guaranteed native-cache cleanup."""
     profile_spec = get_compute_profile(profile)
@@ -438,6 +444,7 @@ def run_end_to_end_pipeline(
             enable_orchestrator=enable_orchestrator,
             orchestrator_model=orchestrator_model,
             dictation_audio=dictation_audio,
+            enable_merlin_report_gen=enable_merlin_report_gen,
         )
 
 
@@ -490,6 +497,7 @@ def _run_end_to_end_pipeline_impl(
     enable_orchestrator: bool = False,
     orchestrator_model: str = ORCHESTRATOR_MODEL_E4B,
     dictation_audio: Optional[str | Path] = None,
+    enable_merlin_report_gen: bool = False,
 ) -> Dict[str, Path]:
     """Internal implementation executed inside `managed_native_cache(...)`."""
     import numpy as np
@@ -585,7 +593,7 @@ def _run_end_to_end_pipeline_impl(
         try:
             payload: Dict[str, Any] = {
                 "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-                "pipeline_version": "4.1.0",
+                "pipeline_version": PIPELINE_VERSION,
                 "module": mod_name,
                 "profile": profile_spec.name,
                 "runtime_efficiency": runtime_eff,
@@ -652,6 +660,7 @@ def _run_end_to_end_pipeline_impl(
             prior_dicom=prior_dicom,
             allow_affine_fallback=allow_affine_fallback,
             dictation_audio=dictation_audio,
+            enable_merlin_report_gen=enable_merlin_report_gen,
         )
     except Exception as exc:
         reclaim_stage_memory()
@@ -713,6 +722,7 @@ def _run_end_to_end_pipeline_stages(
     prior_dicom: Optional[str | Path],
     allow_affine_fallback: bool,
     dictation_audio: Optional[str | Path],
+    enable_merlin_report_gen: bool = False,
 ) -> Dict[str, Path]:
     import numpy as np
     import torch
@@ -1121,7 +1131,94 @@ def _run_end_to_end_pipeline_stages(
         # Wave 1.1: Remove stale header-only CONTRAST_PHASE_INCOMPATIBLE once HU phase confirms contrast
         unable_to_assess_all = reconcile_contrast_phase_unable_flags(unable_to_assess_all, resolved_phase)
 
-        # v4.0 Sprint 2 / v4.1 Sprint 4.5: Sequential Unified Detector Queue -> v4_candidates.json
+        # Derive primary organ mask from the exact same aligned canonical atlas (single source of truth!)
+        canon_key = eff_prompt.strip().lower().replace(" ", "_")
+        name_to_canon_id = {v: k for k, v in DEFAULT_ORGAN_ID_TO_NAME.items()}
+        target_oid = name_to_canon_id.get(canon_key)
+        canonical_organ_mask = None
+        if target_oid is not None and organ_label_map_xyz is not None:
+            cand_m = (np.asarray(organ_label_map_xyz, dtype=np.int32) == int(target_oid)).astype(np.uint8)
+            if int(cand_m.sum()) > 0:
+                canonical_organ_mask = cand_m
+        primary_mask_xyz = (
+            canonical_organ_mask
+            if canonical_organ_mask is not None
+            else (model2_mask_xyz if model2_mask_xyz is not None else np.zeros(canonical_shape, dtype=np.uint8))
+        )
+
+        # Single source of truth for Model 1 & Model 2 measurements on canonical aligned grid
+        bp_measurement = compute_mask_measurements(
+            binary_mask=primary_mask_xyz,
+            spacing_mm=study.spacing_mm,
+            prompt=eff_prompt,
+            model_name="TotalSegmentator / Canonical Organ Atlas",
+        )
+        model2_result_dict = model2_result.to_dict()
+        if target_oid is not None and canon_key in (organ_panel.get("organs") or {}):
+            organ_panel["organs"][canon_key]["volume_cc"] = round(float(bp_measurement.volume_cc), 4)
+            organ_panel["organs"][canon_key]["max_3d_diameter_mm"] = round(float(bp_measurement.max_diameter_mm), 2)
+        organ_panel_path.write_text(json.dumps(organ_panel, indent=2), encoding="utf-8")
+
+        # Run Merlin (phenotype-only by default to avoid 28.5 GB report-gen download) BEFORE Stage 2/3/4
+        use_merlin = route_cfg.get("merlin", True) if enable_merlin is None else bool(enable_merlin)
+        if use_merlin:
+            merlin_gen_rep = bool(enable_merlin_report_gen and profile_spec.name != "colab_t4")
+            merlin_m = Merlin3DModel(generate_report=merlin_gen_rep)
+            with stage_resource_monitor("stage2_merlin_3d", audit_bucket=resource_telemetry):
+                try:
+                    merlin_input = canonical_ref_nifti if canonical_ref_nifti is not None and canonical_ref_nifti.is_file() else study.volume_hu
+                    m_pred = merlin_m.predict_volume(merlin_input, clinical_indication=eff_indication)
+                    merlin_dict = m_pred.to_dict()
+                    models_provenance.append({"name": m_pred.model_name, "version": m_pred.model_id, "weight_sha256": "merlin_hf_cached"})
+                finally:
+                    merlin_m.unload()
+                    reclaim_stage_memory()
+                    release_cuda_memory()
+
+        # v4.1.1 Fix 4: Run Stage 2/3/4 pathology detection BEFORE unified v4_candidates & VLM verification
+        stage2_payload = run_stage2_detection(
+            volume_hu=study.volume_hu,
+            organ_label_map=organ_label_map_xyz,
+            spacing_mm=study.spacing_mm,
+            organ_panel=organ_panel,
+            phase_hu_volumes=phase_hu_volumes or None,
+            region=eff_region,
+            output_json_path=stage2_path,
+        )
+        stage3_payload = run_stage3_segmentation(
+            volume_hu=study.volume_hu,
+            organ_label_map=organ_label_map_xyz,
+            spacing_mm=study.spacing_mm,
+            stage2_candidates=stage2_payload.get("candidates", []),
+            min_lesion_cc_override=min_lesion_cc,
+            output_json_path=stage3_path,
+            phase_hu_volumes=phase_hu_volumes or None,
+        )
+        confirmed_pathology_findings = list(stage3_payload.get("verified_lesions", []))
+        rejected_pathology_candidates = list(stage3_payload.get("rejected_candidates", []))
+        stage4_payload = run_stage4_classification(
+            stage3_payload=stage3_payload,
+            phase_hu_volumes=phase_hu_volumes or None,
+            lesion_masks=stage3_payload.get("_verified_masks"),
+            merlin_result=merlin_dict,
+            organ_panel=organ_panel,
+            output_json_path=stage4_path,
+        )
+        suppressed_names = {
+            str(s.get("finding_name") or "").strip().lower()
+            for s in (stage4_payload.get("suppressed_contrast_artifacts") or [])
+            if isinstance(s, dict)
+        }
+        if suppressed_names:
+            confirmed_pathology_findings = [
+                p
+                for p in confirmed_pathology_findings
+                if str(p.get("prompt") or p.get("finding_name") or "").strip().lower() not in suppressed_names
+            ]
+        triage_priority = compute_abdomen_triage_priority(stage4_payload, organ_panel, module=mod_name)
+        mem_trace.append(release_memory("after_stage2_3_merlin_nnunet"))
+
+        # v4.0 Sprint 2 / v4.1.1: Sequential Unified Detector Queue (now includes Stage 3/4 lesions) -> v4_candidates.json
         det_names = (
             {d.strip().lower() for d in str(detectors).split(",") if d.strip()}
             if detectors
@@ -1162,6 +1259,8 @@ def _run_end_to_end_pipeline_stages(
                     "volume_hu_coarse": study.volume_hu,
                     "pooled_coarse_features": pooled_coarse_feats,
                     "coarse_spacing_mm": study.spacing_mm,
+                    "stage4_findings": stage4_payload.get("classified_findings") or [],
+                    "stage3_verified_lesions": confirmed_pathology_findings,
                 },
                 memory_release_cb=lambda tag: mem_trace.append(release_memory(tag)),
                 output_json_path=run_dir / "v4_candidates.json",
@@ -1174,90 +1273,6 @@ def _run_end_to_end_pipeline_stages(
         unable_to_assess_all = merged_uta
         v4_candidates_payload["unable_to_assess"] = merged_uta
         (run_dir / "v4_candidates.json").write_text(json.dumps(v4_candidates_payload, indent=2), encoding="utf-8")
-
-        # Derive primary organ mask from the exact same aligned canonical atlas (single source of truth!)
-        canon_key = eff_prompt.strip().lower().replace(" ", "_")
-        name_to_canon_id = {v: k for k, v in DEFAULT_ORGAN_ID_TO_NAME.items()}
-        target_oid = name_to_canon_id.get(canon_key)
-        canonical_organ_mask = None
-        if target_oid is not None and organ_label_map_xyz is not None:
-            cand_m = (np.asarray(organ_label_map_xyz, dtype=np.int32) == int(target_oid)).astype(np.uint8)
-            if int(cand_m.sum()) > 0:
-                canonical_organ_mask = cand_m
-        primary_mask_xyz = (
-            canonical_organ_mask
-            if canonical_organ_mask is not None
-            else (model2_mask_xyz if model2_mask_xyz is not None else np.zeros(canonical_shape, dtype=np.uint8))
-        )
-
-        # Single source of truth for Model 1 & Model 2 measurements on canonical aligned grid
-        bp_measurement = compute_mask_measurements(
-            binary_mask=primary_mask_xyz,
-            spacing_mm=study.spacing_mm,
-            prompt=eff_prompt,
-            model_name="TotalSegmentator / Canonical Organ Atlas",
-        )
-        model2_result_dict = model2_result.to_dict()
-        if target_oid is not None and canon_key in (organ_panel.get("organs") or {}):
-            organ_panel["organs"][canon_key]["volume_cc"] = round(float(bp_measurement.volume_cc), 4)
-            organ_panel["organs"][canon_key]["max_3d_diameter_mm"] = round(float(bp_measurement.max_diameter_mm), 2)
-        organ_panel_path.write_text(json.dumps(organ_panel, indent=2), encoding="utf-8")
-
-        use_merlin = route_cfg.get("merlin", True) if enable_merlin is None else bool(enable_merlin)
-        if use_merlin:
-            merlin_m = Merlin3DModel()
-            with stage_resource_monitor("stage2_merlin_3d", audit_bucket=resource_telemetry):
-                try:
-                    merlin_input = canonical_ref_nifti if canonical_ref_nifti is not None and canonical_ref_nifti.is_file() else study.volume_hu
-                    m_pred = merlin_m.predict_volume(merlin_input, clinical_indication=eff_indication)
-                    merlin_dict = m_pred.to_dict()
-                    models_provenance.append({"name": m_pred.model_name, "version": m_pred.model_id, "weight_sha256": "merlin_hf_cached"})
-                finally:
-                    merlin_m.unload()
-                    reclaim_stage_memory()
-                    release_cuda_memory()
-
-        stage2_payload = run_stage2_detection(
-            volume_hu=study.volume_hu,
-            organ_label_map=organ_label_map_xyz,
-            spacing_mm=study.spacing_mm,
-            organ_panel=organ_panel,
-            phase_hu_volumes=phase_hu_volumes or None,
-            region=eff_region,
-            output_json_path=stage2_path,
-        )
-        stage3_payload = run_stage3_segmentation(
-            volume_hu=study.volume_hu,
-            organ_label_map=organ_label_map_xyz,
-            spacing_mm=study.spacing_mm,
-            stage2_candidates=stage2_payload.get("candidates", []),
-            min_lesion_cc_override=min_lesion_cc,
-            output_json_path=stage3_path,
-            phase_hu_volumes=phase_hu_volumes or None,
-        )
-        confirmed_pathology_findings = list(stage3_payload.get("verified_lesions", []))
-        rejected_pathology_candidates = list(stage3_payload.get("rejected_candidates", []))
-        stage4_payload = run_stage4_classification(
-            stage3_payload=stage3_payload,
-            phase_hu_volumes=phase_hu_volumes or None,
-            lesion_masks=stage3_payload.get("_verified_masks"),
-            merlin_result=merlin_dict,
-            organ_panel=organ_panel,
-            output_json_path=stage4_path,
-        )
-        suppressed_names = {
-            str(s.get("finding_name") or "").strip().lower()
-            for s in (stage4_payload.get("suppressed_contrast_artifacts") or [])
-            if isinstance(s, dict)
-        }
-        if suppressed_names:
-            confirmed_pathology_findings = [
-                p
-                for p in confirmed_pathology_findings
-                if str(p.get("prompt") or p.get("finding_name") or "").strip().lower() not in suppressed_names
-            ]
-        triage_priority = compute_abdomen_triage_priority(stage4_payload, organ_panel)
-        mem_trace.append(release_memory("after_stage2_3_merlin_nnunet"))
 
     # Visual Slice Extraction (Standard Radiological R/L Orientation)
     key_slices = extract_informative_slices(
@@ -1513,6 +1528,24 @@ def _run_end_to_end_pipeline_stages(
         verifications_by_id=ver_by_id,
     )
     canonical_unified_findings = dedup_bundle["canonical_findings"]
+    # Sync verifier statuses back onto Stage 4 classified_findings so stage4_classifications.json stays consistent
+    if isinstance(stage4_payload, dict) and isinstance(stage4_payload.get("classified_findings"), list) and ver_by_id:
+        id_alias_map = dedup_bundle.get("id_alias_map") or {}
+        canon_by_fid = {str(c.get("finding_id") or ""): c for c in canonical_unified_findings if isinstance(c, dict)}
+        s4_updated = False
+        for s4_item in stage4_payload["classified_findings"]:
+            if not isinstance(s4_item, dict):
+                continue
+            s4_fid = str(s4_item.get("finding_id") or "")
+            mapped_fid = str(id_alias_map.get(s4_fid) or s4_fid)
+            c_match = canon_by_fid.get(mapped_fid)
+            if c_match is not None and c_match.get("verifier_status"):
+                s4_item["verifier_status"] = c_match["verifier_status"]
+                if c_match.get("consensus_tier"):
+                    s4_item["consensus_tier"] = c_match["consensus_tier"]
+                s4_updated = True
+        if s4_updated and stage4_path.is_file():
+            stage4_path.write_text(json.dumps(stage4_payload, indent=2), encoding="utf-8")
     finding_gallery_items = reconcile_gallery_finding_ids(
         finding_gallery_items,
         canonical_unified_findings,
@@ -1535,7 +1568,7 @@ def _run_end_to_end_pipeline_stages(
     cur_recs_typed = [
         finding_dict_to_attribute_record(f, source="current_3d", study_date=cur_study_date)
         for f in canonical_unified_findings
-        if isinstance(f, dict)
+        if isinstance(f, dict) and str(f.get("verifier_status") or "").strip().upper() != "LIKELY_ARTIFACT"
     ]
     v4_long_path = run_dir / "v4_longitudinal.json"
     if prior_dicom:
@@ -1689,7 +1722,7 @@ def _run_end_to_end_pipeline_stages(
     ng_badge_status = "PASSED" if bool(numeric_guard_res.get("numeric_guard_passed", True)) else "FLAGGED"
     audit_payload = {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-        "pipeline_version": "4.1.0",
+        "pipeline_version": PIPELINE_VERSION,
         "module": mod_name,
         "profile": profile_spec.name,
         "orchestrator_trace_path": (
@@ -1779,7 +1812,7 @@ def _run_end_to_end_pipeline_stages(
                 ),
             )
 
-    print(f"Pipeline v3.1 complete ({mod_name} / {profile_spec.name}) | Priority: {triage_priority} | NumericGuard: {numeric_guard_res.get('enforcement_action')}")
+    print(f"Pipeline v{PIPELINE_VERSION} complete ({mod_name} / {profile_spec.name}) | Priority: {triage_priority} | NumericGuard: {numeric_guard_res.get('enforcement_action')}")
     out_artifacts: Dict[str, Path] = {
         "run_dir": run_dir,
         "ood_gate_json": ood_gate_path,
@@ -1821,6 +1854,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-dir", default=None, help="Optional explicit run output directory.")
     parser.add_argument("--enable-merlin", dest="enable_merlin", action="store_true", default=None)
     parser.add_argument("--disable-merlin", dest="enable_merlin", action="store_false")
+    parser.add_argument("--enable-merlin-report-gen", action="store_true", default=False, help="Opt-in Merlin 28.5 GB RadiologyReport head (disabled by default and on colab_t4).")
     parser.add_argument("--enable-sandbox-calcs", dest="enable_sandbox_calcs", action="store_true", default=True)
     parser.add_argument("--no-sandbox-calcs", dest="enable_sandbox_calcs", action="store_false")
     parser.add_argument("--anonymize-dicom", action="store_true")
@@ -1905,6 +1939,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             enable_orchestrator=args.orchestrator,
             orchestrator_model=args.orchestrator_model,
             dictation_audio=args.dictation_audio,
+            enable_merlin_report_gen=args.enable_merlin_report_gen,
         )
     except Exception as exc:
         print(f"[ERROR] End-to-end pipeline failed: {type(exc).__name__}: {exc}", file=sys.stderr)

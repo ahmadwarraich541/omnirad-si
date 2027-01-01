@@ -752,19 +752,28 @@ def _rgb_to_pil_image(rgb_data: Any, panel_size: int = 384) -> Any:
 
 def _candidate_priority_tier(candidate: Any) -> int:
     """
-    Deterministic candidate priority tier so dedicated 3D detectors and focal masses
-    always outrank broad fibroglandular breast HU asymmetries on T4 candidate caps.
+    Deterministic candidate priority tier so dedicated 3D detectors, Stage 3/4 pathology,
+    and chest screen densities always outrank heuristic breast HU blobs on T4 candidate caps.
     """
     src = str(getattr(candidate, "source_detector", "") or "").lower()
     ftype = str(getattr(candidate, "finding_type", "") or "").lower()
 
-    if "monai_lung_nodule" in src or "lymph_node" in src or "nodule_3d" in src:
+    if "det_hu_breast" in src or ("breast" in ftype and "monai" not in src and "nnunet" not in src) or "fibroglandular" in ftype:
+        return 4
+    if "monai_lung_nodule" in src or "lymph_node" in src or "nodule_3d" in src or "nnunet" in src:
         return 0
-    if "hepatic_mass" in src or "hepatic_mass" in ftype or "mass" in ftype or "tumor" in ftype:
+    if (
+        "stage3_4_pathology" in src
+        or "hepatic_mass" in src
+        or "hepatic_mass" in ftype
+        or any(k in ftype for k in ("nodule", "consolidation", "pulmonary", "lung", "mediastin", "mass", "tumor"))
+    ):
         return 1
-    if "cyst" in src or "cyst" in ftype or "calcif" in src or "calcif" in ftype or "calculus" in ftype:
+    if "det_hu_chest_screen" in src or any(
+        k in ftype or k in src for k in ("cyst", "calcif", "calculus", "bone", "ascites", "effusion", "opacity", "density")
+    ):
         return 2
-    if "breast" in ftype or "breast" in src or "fibroglandular" in ftype:
+    if "coarse_global_ml_decoder" in src:
         return 3
     return 2
 
@@ -862,11 +871,16 @@ def extract_candidate_rgb_slab(
         crop_bundle = extract_native_roi_crop(native_ref, native_bbox, pad_mm=context_pad_mm)
         crop_hu = crop_bundle["crop_hu"]
         try:
+            native_nz = int(native_ref.shape_xyz[2])
             cx0, cx1, cy0, cy1, cz0, cz1 = crop_bundle["crop_bbox_xyz"]
             center_z = getattr(candidate, "peak_z_native", None)
             if center_z is None:
                 center_z = (int(native_bbox[4]) + int(native_bbox[5])) // 2
-            z_globals = _select_centered_slab_z_indices(int(center_z), cz0, cz1, slab_slices=slab_slices)
+            center_z = max(0, min(native_nz - 1, int(center_z)))
+            cz0_c = max(0, min(native_nz - 1, int(cz0)))
+            cz1_c = max(cz0_c, min(native_nz - 1, int(cz1)))
+            z_globals = _select_centered_slab_z_indices(int(center_z), cz0_c, cz1_c, slab_slices=slab_slices)
+            assert all(0 <= gz < native_nz for gz in z_globals), f"Native Z out of bounds: {z_globals} vs {native_nz}"
             total_n = len(z_globals)
             pairs: List[Tuple[Any, str]] = []
             for k, gz in enumerate(z_globals, start=1):
@@ -875,6 +889,27 @@ def extract_candidate_rgb_slab(
                 rgb_2d = rgb_encoder(orient_slice_radiological(sl_2d, "axial"))
                 pil_img = _rgb_to_pil_image(rgb_2d, panel_size=panel_size)
                 pairs.append((pil_img, f"CANDIDATE {finding_id} SLAB {k}/{total_n} (NATIVE_Z={gz})"))
+            if coarse_volume_hu is not None:
+                _, _, coarse_nz = _infer_volume_shape_3d(coarse_volume_hu)
+                if coarse_nz > 0:
+                    raw_cz = getattr(candidate, "peak_z_coarse", None)
+                    if raw_cz is None:
+                        raw_cz = int(round(center_z * (coarse_nz - 1) / max(1, native_nz - 1)))
+                    center_z_c = max(0, min(coarse_nz - 1, int(raw_cz)))
+                    coarse_z_indices = _select_centered_slab_z_indices(
+                        center_z_c, 0, coarse_nz - 1, slab_slices=len(z_globals)
+                    )
+                    assert all(0 <= cz < coarse_nz for cz in coarse_z_indices), (
+                        f"Coarse Z out of bounds: {coarse_z_indices} vs {coarse_nz}"
+                    )
+                    return {
+                        "finding_id": finding_id,
+                        "region": region,
+                        "source_space": "native_memmap",
+                        "slice_indices": coarse_z_indices,
+                        "native_slice_indices": z_globals,
+                        "rgb_pil_pairs": pairs,
+                    }
             return {
                 "finding_id": finding_id,
                 "region": region,
@@ -912,7 +947,9 @@ def extract_candidate_rgb_slab(
             if center_z is None:
                 center_z = nz // 2
 
-        z_globals = _select_centered_slab_z_indices(int(center_z), 0, nz - 1, slab_slices=slab_slices)
+        center_z = max(0, min(nz - 1, int(center_z)))
+        z_globals = _select_centered_slab_z_indices(center_z, 0, nz - 1, slab_slices=slab_slices)
+        assert all(0 <= gz < nz for gz in z_globals), f"Coarse Z out of bounds: {z_globals} vs {nz}"
         total_n = len(z_globals)
         pairs = []
         for k, gz in enumerate(z_globals, start=1):

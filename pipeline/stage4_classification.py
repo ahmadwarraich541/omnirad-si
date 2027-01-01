@@ -163,8 +163,11 @@ def classify_verified_lesion(
     else:
         category = "solid_hypodense_mass"
 
-    # 2. Cross-model corroboration count
-    supporting_models = list(lesion_group.get("supporting_models") or ["nnU-Net v2", "MONAI HU Gate"])
+    # 2. Cross-model corroboration count (never auto-stamp deterministic-only findings as VERIFIED_FINDING)
+    supporting_models = list(
+        lesion_group.get("supporting_models")
+        or [str(lesion_group.get("source_model") or "Deterministic 3D HU/CC Gate")]
+    )
     for m_item in merlin_phenotypes or []:
         lbl = str(m_item.get("label", "")).lower() if isinstance(m_item, dict) else str(m_item).lower()
         if any(tok in lbl for tok in prompt_l.split() if len(tok) > 3):
@@ -182,9 +185,12 @@ def classify_verified_lesion(
                 supporting_models.append("MedGemma 2")
             break
 
-    is_verified = len(supporting_models) >= 2
-    ver_status = "VERIFIED_FINDING" if is_verified else "INDETERMINATE"
-    consensus_tier = "VERIFIED_FINDING" if is_verified else "INDETERMINATE_NEEDS_REVIEW"
+    has_visual_corroboration = any(
+        any(v in str(m) for v in ("MedGemma 2", "Pillar0-HeadCT"))
+        for m in supporting_models
+    )
+    ver_status = "VERIFIED_FINDING" if has_visual_corroboration else "UNVERIFIED_CANDIDATE"
+    consensus_tier = "VERIFIED_FINDING" if has_visual_corroboration else "INDETERMINATE_NEEDS_REVIEW"
     cal_obj = CalibrationAdapter.from_json_path().calibrate(
         detector_name=str(supporting_models[0]) if supporting_models else "det_hu_lesion",
         finding_category=category,

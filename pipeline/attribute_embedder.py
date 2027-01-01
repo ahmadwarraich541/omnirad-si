@@ -88,7 +88,9 @@ def normalize_finding_category(text: str) -> str:
         return "bone_lesion"
     if any(k in tl for k in ("steatosis", "fatty")):
         return "steatosis"
-    if any(k in tl for k in ("consolidation", "opacity", "ground-glass")):
+    if "consolidation" in tl:
+        return "consolidation"
+    if any(k in tl for k in ("opacity", "ground-glass")):
         return "opacity"
     return re.sub(r"[^a-z0-9]+", "_", tl).strip("_") or "unspecified"
 
@@ -217,12 +219,12 @@ class AttributeAwareFindingEmbedder:
             return _l2_normalize(list(enc(self._record_to_text(rec))))
 
         vec = [0.0] * self.dim
-        _add_hashed_slot(vec, "organ", normalize_organ_compartment(rec.organ), weight=0.35)
-        _add_hashed_slot(vec, "cat", normalize_finding_category(rec.finding_category), weight=0.22)
-        _add_hashed_slot(vec, "sub", rec.subregion_lobe, weight=0.15)
-        _add_hashed_slot(vec, "lat", normalize_laterality(rec.laterality), weight=0.13)
-        _add_hashed_slot(vec, "morph", rec.morphology_attenuation, weight=0.10)
-        _add_hashed_slot(vec, "size", _size_bucket(rec.max_diameter_mm), weight=0.05)
+        _add_hashed_slot(vec, "cat", normalize_finding_category(rec.finding_category), weight=0.34)
+        _add_hashed_slot(vec, "organ", normalize_organ_compartment(rec.organ), weight=0.32)
+        _add_hashed_slot(vec, "lat", normalize_laterality(rec.laterality), weight=0.14)
+        _add_hashed_slot(vec, "sub", rec.subregion_lobe, weight=0.10)
+        _add_hashed_slot(vec, "morph", rec.morphology_attenuation, weight=0.06)
+        _add_hashed_slot(vec, "size", _size_bucket(rec.max_diameter_mm), weight=0.04)
         return _l2_normalize(vec)
 
     def compute_similarity(
@@ -240,6 +242,13 @@ class AttributeAwareFindingEmbedder:
                 "backend": self.backend_name,
             }
         sim = _cosine_sim(self.encode(a), self.encode(b))
+        cat_a = normalize_finding_category(a.finding_category)
+        cat_b = normalize_finding_category(b.finding_category)
+        if cat_a != "unspecified" and cat_b != "unspecified":
+            if cat_a == cat_b:
+                sim = min(1.0, sim + 0.06)
+            else:
+                sim = max(0.0, sim - 0.10)
         return {
             "compatible": True,
             "block_reason": None,
